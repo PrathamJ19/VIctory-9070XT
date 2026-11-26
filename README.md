@@ -141,6 +141,27 @@ thread and was on the frame's chain for 10.5 ms a frame (single passes up to
 up), at a 5950X's 19 GB/s. The smaller budget mostly takes the spikes off.
 `Run VIctory 9070XT (Fast).bat` uses it with the Series X profile.
 
+### More title memory in place (2026-11-27)
+
+Same window, Series X, high settings, patches and the texture budget on:
+
+| Added | median ms | mean ms |
+|---|---|---|
+| nothing | 66.3 | 73.4 |
+| `VICTORY_PORT_WIDE=1` (port 1 above 4 GiB too) | 55.4 | 60.7 |
+| and `VICTORY_INPLACE=1` | 56.2 | 58.8 |
+| and `VICTORY_INPLACE=2` (title buffers in private memory too) | **46.1** (21.7 fps) | 53.8 |
+
+With both, 3,620 title buffers and 86 windows (about 1.9 GB) have no host
+copy: the submitting thread's preparing went from about 50 ms to 29, landing
+from 30 to 14. `VICTORY_INPLACE=2` is documented as unsafe with late waits,
+which the relay implies: CPU steps of ours that read such memory (about 38
+buffer copies a frame) may read it before a flight has written it. No crash
+in the runs; glitches are what to look for. `VICTORY_RELAY=0` with it (and
+`VICTORY_KEEP_SNAPSHOTS=1`) ends in the title's own assert at
+image+0x19f4f58. Unlocking 60 fps (`VICTORY_FRAME_INTERVAL_MS=16.667`) cost
+6 ms a frame at 66 ms: worth trying again near 33.
+
 ## How to run it
 
 You need Windows 10/11 x64, a CPU with AVX2, a Direct3D 12 GPU with shader
