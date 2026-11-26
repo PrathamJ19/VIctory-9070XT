@@ -84,6 +84,57 @@ fn address_range(flags: u64) -> (usize, usize) {
     (1 << 32, (1 << bits) - 1)
 }
 
+/// Address space below 4 GiB held from the start of a run, until the title
+/// first asks for 32-bit memory ([`hold_low_space`]).
+static LOW_HOLD: Mutex<Option<(usize, usize)>> = Mutex::new(None);
+
+/// Holds `VICTORY_LOW_HOLD_MB` (320 unless set; 0: nothing) of address space
+/// below 4 GiB, reserved at the start of a run, before the title's image, its
+/// libraries and the host's driver are loaded: given back the moment the
+/// title first asks for memory below 4 GiB ([`XMemVirtualAlloc`]), so that
+/// its 185 MB graphics heap there finds one free stretch. Without it, what
+/// the run had put below 4 GiB by then (threads' stacks, heaps, the driver's
+/// mappings) left no stretch that size in some runs: the title's
+/// `XMemVirtualAlloc` was refused ("not enough memory resources") and the
+/// title stopped at its own assert during System Init (image+0x19f4f58),
+/// in every run once the driver's shader cache had been warmed.
+pub fn hold_low_space() {
+    let mb = std::env::var("VICTORY_LOW_HOLD_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(320);
+    if mb == 0 {
+        return;
+    }
+    let size = mb << 20;
+    let mut requirements = MEM_ADDRESS_REQUIREMENTS {
+        LowestStartingAddress: std::ptr::null_mut(),
+        HighestEndingAddress: u32::MAX as usize as *mut c_void,
+        Alignment: 0,
+    };
+    let mut parameter = MEM_EXTENDED_PARAMETER::default();
+    parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+    parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+    // SAFETY: a plain reservation of our own; the parameter points at
+    // `requirements`, which outlives the call.
+    let at = unsafe {
+        VirtualAlloc2(GetCurrentProcess(), std::ptr::null(), size, MEM_RESERVE, PAGE_NOACCESS, &mut parameter, 1)
+    };
+    if at.is_null() {
+        tracing::warn!(mb, error = %std::io::Error::last_os_error(), "no address space below 4 GiB held for the title (VICTORY_LOW_HOLD_MB)");
+        return;
+    }
+    tracing::info!(mb, at = format_args!("{at:p}"), "address space below 4 GiB held for the title's 32-bit memory (VICTORY_LOW_HOLD_MB)");
+    *LOW_HOLD.lock().unwrap_or_else(|e| e.into_inner()) = Some((at as usize, size));
+}
+
+/// Gives back what [`hold_low_space`] held, once.
+fn release_low_hold() {
+    let held = LOW_HOLD.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some((at, size)) = held {
+        // SAFETY: our own reservation, nothing in it.
+        unsafe { VirtualFree(at as *mut c_void, 0, MEM_RELEASE) };
+        tracing::info!(at = format_args!("{at:#x}"), mb = size >> 20, "address space below 4 GiB given to the title");
+    }
+}
+
 pub extern "system" fn XMemVirtualAlloc(
     base: *mut c_void,
     size: usize,
@@ -91,6 +142,9 @@ pub extern "system" fn XMemVirtualAlloc(
     flags: u64,
     protect: u32,
 ) -> *mut c_void {
+    if flags & ADDRESS_32BIT != 0 {
+        release_low_hold();
+    }
     let (lowest, highest) = address_range(flags);
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,

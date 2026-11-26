@@ -6,6 +6,10 @@
 # -More         other settings: -More @{VICTORY_PANEL='1'}
 # -Console      series-x (default) or series-s: the title's Series S profile (1080p, less to move each frame)
 # -Fsr4K        PC FidelityFX 4.1.2 at 3840x2160 (quality, balanced or performance; Series X only)
+# -Precache     first compiles the host pipelines of every pipeline the title ever created
+#               (VICTORY_PIPELINE_BOOK writes them down) into the driver's shader cache, with
+#               this run's settings: all of them once (minutes), then only new ones (seconds)
+# -PrecacheOnly the same, and the title is not started
 # -Retries      starts again this often (default 25) when the driver's compiler crashed on a pipeline
 # Run it from a normal window, not as administrator: the driver then keeps its shader cache elsewhere.
 param(
@@ -16,7 +20,9 @@ param(
     [hashtable]$More = @{},
     [int]$Retries = 25,
     [ValidateSet('series-x', 'series-s')][string]$Console = 'series-x',
-    [ValidateSet('quality', 'balanced', 'performance')][string]$Fsr4K
+    [ValidateSet('quality', 'balanced', 'performance')][string]$Fsr4K,
+    [switch]$Precache,
+    [switch]$PrecacheOnly
 )
 $settings = @{
     VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_RELAY = '2'; VICTORY_WIDE_BACK = '1'; VICTORY_CARD_REHASH_RUNS = '1'
@@ -60,6 +66,13 @@ if (Test-Path $toml) {
 function Get-CrashedCount { if ($crashedFile -and (Test-Path $crashedFile)) { @(Get-Content $crashedFile).Count } else { 0 } }
 Push-Location (Join-Path $PSScriptRoot '..')   # victory.toml is looked for here
 try {
+    if ($Precache -or $PrecacheOnly) {
+        # The same settings as the run below: they are part of what the
+        # driver's cache keys a pipeline by (the translations, the roots).
+        Write-Host 'Precaching shaders: pipelines not yet in the driver''s cache are compiled now.'
+        & $victory warm
+        if ($PrecacheOnly) { return }
+    }
     for ($try = 0; ; $try++) {
         $before = Get-CrashedCount
         & $victory run $Exe --execute --console $Console

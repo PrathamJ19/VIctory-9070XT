@@ -53,6 +53,8 @@ pub fn run(
 
     if execute {
         check_cpu_features()?;
+        // Before anything else takes address space below 4 GiB.
+        victory_hle::modules::xmem::hold_low_space();
     }
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();

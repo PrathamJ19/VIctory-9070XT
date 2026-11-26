@@ -9210,6 +9210,38 @@ struct Presenter {
     /// Composes a second presented plane over the first ([`crate::compose`]).
     composer: Option<crate::compose::Composer>,
     panel: panel::Panel,
+    /// The swap chain allows tearing ([`present_tearing`]): presents may
+    /// go out at once, which a variable-refresh display follows.
+    tearing: bool,
+}
+
+/// `VICTORY_PRESENT_TEARING=1`: the swap chain is made to allow tearing (if
+/// the system supports it) and each present asks for it. In a borderless or
+/// windowed game on a FreeSync / variable-refresh display the screen then
+/// refreshes when a frame is ready, instead of holding it for the next fixed
+/// refresh: at 20-40 frames a second, frames come at even intervals instead
+/// of a 60 Hz cadence's alternating 33 and 50 ms. Without such a display a
+/// frame may tear. Off by default.
+fn present_tearing() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_PRESENT_TEARING").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Whether the system can present with tearing (`DXGI_FEATURE_PRESENT_ALLOW_TEARING`).
+fn tearing_supported(factory: &IDXGIFactory2) -> bool {
+    let Ok(factory) = factory.cast::<IDXGIFactory5>() else {
+        return false;
+    };
+    let mut allowed = windows::core::BOOL(0);
+    // SAFETY: writes a BOOL of the size given.
+    let ok = unsafe {
+        factory.CheckFeatureSupport(
+            DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+            (&raw mut allowed).cast(),
+            size_of_val(&allowed) as u32,
+        )
+    };
+    ok.is_ok() && allowed.as_bool()
 }
 
 /// The frame rate, shown in the window's caption every second and logged
@@ -9692,7 +9724,13 @@ impl Host {
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(BUFFERS, width, height, format, DXGI_SWAP_CHAIN_FLAG(0))
+                    .ResizeBuffers(
+                        BUFFERS,
+                        width,
+                        height,
+                        format,
+                        if p.tearing { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) },
+                    )
             };
             match resized {
                 Ok(()) => {
@@ -9907,7 +9945,7 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
             let mut showing = crate::timeline::span("the host's Present");
-            let status = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            let status = p.swap_chain.Present(0, if p.tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) });
             showing.next("the frame meter");
             if status == windows::Win32::Foundation::S_OK {
                 p.panel.frame(p.meter.line_due());
@@ -9936,6 +9974,10 @@ impl Host {
         // SAFETY: plain object creation for our window.
         unsafe {
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+            let tearing = present_tearing() && tearing_supported(&factory);
+            if present_tearing() {
+                tracing::info!(tearing, "presents that may tear, for a variable-refresh display (VICTORY_PRESENT_TEARING=1)");
+            }
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -9947,6 +9989,7 @@ impl Host {
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 BufferCount: BUFFERS,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                Flags: if tearing { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32 } else { 0 },
                 ..Default::default()
             };
             let swap_chain = factory
@@ -9967,6 +10010,7 @@ impl Host {
                 meter: Meter::new(),
                 composer: None,
                 panel: panel::Panel::new(),
+                tearing,
             })
         }
     }
