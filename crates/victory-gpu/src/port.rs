@@ -102,10 +102,25 @@ static BOUNDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// touch it, their bytes.
 static STATS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
 
+/// `VICTORY_PORT_WIDE=1` (with renderer port #1; off by default, an
+/// experiment for a 5950X + RX 9070 XT, where the frame is the CPU's copies
+/// of title memory): title memory above 4 GiB is used in place too, where
+/// it is one stretch of a section and committed, as below it. The card then
+/// reads and writes those buffers across the bus, where it read copies in
+/// its own memory; nothing is refreshed, snapshotted, fetched or landed for
+/// them. What it risks: memory the title tile-maps later (opened as a heap,
+/// such a mapping removes the device) and the card's time for buffers it
+/// reads a lot.
+fn wide() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_PORT_WIDE").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// Whether `[at, at + len)` may be ported: in the title's 32-bit graphics
-/// memory.
+/// memory (anywhere with [`wide`]).
 pub(crate) fn wanted(at: u64, len: u64) -> bool {
-    on() && at.checked_add(len).is_some_and(|end| end <= LOW && len > 0)
+    let most = if wide() { u64::MAX } else { LOW };
+    on() && at.checked_add(len).is_some_and(|end| end <= most && len > 0)
 }
 
 /// Title memory `[start, start + len)` in place, if [`wanted`] and the
