@@ -3804,6 +3804,16 @@ pub(crate) fn install() {
         }
         let at = r.ExceptionInformation[1];
         let block = at / BLOCK;
+        // Renderer port #2's catcher: a store into a block of the heap it is
+        // catching is done beside the guards and noted by its instruction;
+        // one it cannot do is noted, and the block opened as before.
+        if ours.is_none() && PROTECTED.any(block, block + 1) && crate::port_descriptors::catching(at) {
+            // SAFETY: the context the system passes, to go on from.
+            if crate::titlewrite::store_caught(unsafe { &mut *context }, at, crate::port_descriptors::caught) {
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+            crate::port_descriptors::caught_not_done(at, r.ExceptionAddress as usize);
+        }
         if ours.is_none()
             && PROTECTED.any(block, block + 1)
             // SAFETY: the context the system passes, to go on from.
@@ -4933,6 +4943,43 @@ mod tests {
         }
         assert!(writable(one));
         crate::titlewrite::ON_IN_TEST.set(false);
+        drop_views(section, &[one, two], SIZE);
+        crate::title_memory_section_gone(section);
+    }
+
+    /// Renderer port #2's catcher: stores into a caught block of the marked
+    /// heap fault, are done beside the guard (the other view shows them, the
+    /// block stays read-only) and each record's own store is noted.
+    #[test]
+    fn the_catcher_keeps_a_heap_block_guarded_and_notes_each_store() {
+        const SIZE: usize = 2 * BLOCK;
+        let (section, one, two) = two_views(SIZE);
+        crate::title_memory_section(section, SIZE as u64, true);
+        let pages = |view: usize| vec![view / PAGE, view / PAGE + 1];
+        assert_eq!(guard(one, one + SIZE), Some(pages(one)));
+        // A round that met another test's change of mapping opens the block
+        // (as without the catcher): the next is tried.
+        let mut caught = 0;
+        for round in 1..=40u32 {
+            caught += u32::from(crate::port_descriptors::with_caught_heap(one as u64, SIZE as u64, || {
+                while title_memory_reading_now().is_none() {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                for k in 0..8usize {
+                    // SAFETY: words of the view.
+                    unsafe { ((one + 32 * k + 4) as *mut u32).write_volatile(round << 8 | k as u32) };
+                }
+                let noted = (0..8u64).all(|k| crate::port_descriptors::own_writer_for_test(one as u64 + 32 * k).is_some());
+                // SAFETY: words of the other view.
+                let shown = (0..8usize).all(|k| unsafe { ((two + 32 * k + 4) as *const u32).read_volatile() } == round << 8 | k as u32);
+                assert!(shown, "round {round}: the stores are not in the page");
+                noted && !writable(one)
+            }));
+            // Taken again: its first block told as written, beside the guard
+            // or opened, and guarded again for the next round.
+            assert_eq!(guard(one, one + SIZE), Some(vec![one / PAGE]), "round {round}");
+        }
+        assert!(caught > 10, "caught in {caught} rounds of 40");
         drop_views(section, &[one, two], SIZE);
         crate::title_memory_section_gone(section);
     }

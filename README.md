@@ -292,6 +292,16 @@ fork's `UP_QUEUE`, `SUBMIT_FRAMES=2`, `SUBMIT_DEPTH=128` and `PLACED_ORDER`.
   warning per missed record is said for the run's first 20 and then at
   powers of two (it began again at every frame line: 43,000 in 30
   minutes), and the frame line names the ten busiest writers.
+- **Port 2's catcher** (`VICTORY_PORT_DESCRIPTORS_CATCH`, on with port 2;
+  `0` turns it off): since a block's first write never names a missed
+  record's writer, the block of a missed record is caught for two frames,
+  one block every eight frames, two at a time: each store of the title's
+  into it faults, is done beside the guard (`titlewrite::store_caught`; the
+  block stays read-only and is told as written) and is noted by its
+  instruction, record by record, up to 2,048 stores a block. The fallback's
+  next look at the block names the store that wrote each missed record
+  ("the store that wrote a missed view record, caught"), and a line of its
+  own gives the instructions by count: the ones to hook.
 - **Copies made aside** (`VICTORY_MAKE_ASIDE=1`, `shadow.rs`): timelines of a
   session showed the list threads waiting 20-40 ms at a time for the copy
   map's lock while one thread made a copy or opened title memory in place

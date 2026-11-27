@@ -421,6 +421,47 @@ pub(crate) fn store(context: &mut windows_sys::Win32::System::Diagnostics::Debug
     true
 }
 
+/// For renderer port #2's catcher (`crate::port_descriptors::catching`): the
+/// store that faulted at `at`, in a block being caught, done beside the
+/// guards whatever its place in the code, and told to `told` (its address,
+/// bytes and instruction) once done. `false` if it cannot be (not understood,
+/// not within one block, or no way to the page): nothing was done, and the
+/// caller opens the block as before.
+pub(crate) fn store_caught(
+    context: &mut windows_sys::Win32::System::Diagnostics::Debug::CONTEXT,
+    at: usize,
+    told: impl FnOnce(usize, usize, usize),
+) -> bool {
+    let rip = context.Rip as usize;
+    let mut code = [0u8; 15];
+    // (To the end of the page if the next is not there.)
+    let left = 4096 - rip % 4096;
+    let there = crate::host::read_into(rip as *const u8, &mut code) || {
+        let n = left.min(15);
+        n < 15 && crate::host::read_into(rip as *const u8, &mut code[..n])
+    };
+    let Some(store) = there.then(|| decode::store(&code, context)).flatten() else {
+        return false;
+    };
+    const BLOCK: usize = crate::watch::PAGE;
+    let end = store.at.wrapping_add(store.size);
+    if store.size == 0 || !(store.at..end).contains(&at) || store.at / BLOCK != (end - 1) / BLOCK {
+        return false;
+    }
+    let mut done = false;
+    // (Weight 0: the catcher counts its own stores, a few blocks at a time.)
+    let put = crate::watch::put_beside(store.at / BLOCK, 0, |delta| {
+        // SAFETY: the bytes the title is storing to, at our view of them.
+        done = unsafe { store.run(context, store.at.wrapping_add(delta)) };
+    });
+    if put != Beside::Done || !done {
+        return false;
+    }
+    told(store.at, store.size, rip);
+    context.Rip += store.len as u64;
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

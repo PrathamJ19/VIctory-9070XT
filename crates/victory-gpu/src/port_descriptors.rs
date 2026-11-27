@@ -37,7 +37,7 @@
 //! until the fallback looks at its page; nothing reads such a slot as a
 //! descriptor (the title wrote no descriptor there).
 
-use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicU64, AtomicUsize, Ordering::{AcqRel, Acquire, Relaxed, Release}};
+use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::{AcqRel, Acquire, Relaxed, Release}};
 
 /// Whether renderer port #2 is on.
 pub fn on() -> bool {
@@ -359,6 +359,7 @@ pub(crate) fn asked(ranges: &[(usize, usize)]) {
 pub(crate) fn to_check(frame: u64) -> Vec<usize> {
     let mut f = FALLBACK.lock().unwrap_or_else(|e| e.into_inner());
     if whole() {
+        let_go_caught(frame);
         let out: Vec<usize> = std::mem::take(&mut f.pages).into_iter().collect();
         CHECKED[0].fetch_add(out.len() as u64, Relaxed);
         return out;
@@ -367,6 +368,7 @@ pub(crate) fn to_check(frame: u64) -> Vec<usize> {
         return Vec::new();
     }
     f.looked = frame;
+    let_go_caught(frame);
     // What the last look's pages took (they were all looked at by now: the
     // sync that took them waited for its threads).
     let ns_now = CHECK_NS_ALL.load(Relaxed);
@@ -433,7 +435,27 @@ pub(crate) fn missed(index: u32, handle: u64, view: bool, tabled: bool) {
         let mut by = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
         *by.entry(writer.clone()).or_default() += 1;
     }
-    if n < 20 || n.is_power_of_two() {
+    // The record's own writer, if the catcher saw its store; else its block
+    // is caught some frames on.
+    let own = own_writer(handle);
+    match own {
+        Some(own) => {
+            let name = own_name(own, base, size);
+            let k = CAUGHT[3].fetch_add(1, Relaxed);
+            *OWN_WRITERS.lock().unwrap_or_else(|e| e.into_inner()).entry(name.clone()).or_default() += 1;
+            if k < 20 || k.is_power_of_two() {
+                tracing::warn!(
+                    slot = index,
+                    handle = format_args!("{handle:#x}"),
+                    own_writer = %name,
+                    block_writer = %writer,
+                    "renderer port 2: the store that wrote a missed view record, caught (VICTORY_PORT_DESCRIPTORS_CATCH)"
+                );
+            }
+        }
+        None => arm(handle, crate::frame::current()),
+    }
+    if own.is_none() && (n < 20 || n.is_power_of_two()) {
         tracing::warn!(
             slot = index,
             handle = format_args!("{handle:#x}"),
@@ -441,6 +463,216 @@ pub(crate) fn missed(index: u32, handle: u64, view: bool, tabled: bool) {
             "renderer port 2: a view record in the title's heap that no store told of (found by the fallback; made now)"
         );
     }
+}
+
+// The catcher (`VICTORY_PORT_DESCRIPTORS_CATCH`, on with port #2; `0` turns
+// it off). A missed record's block writer ([`faulted`]) is the block's first
+// write after it was guarded: the frame allocator's bookkeeping, a vertex
+// loop, the runtime's `memcpy` (run d454811's writers, `BOOKKEEPING`), never
+// the record's. So a block where a record was missed is caught: while it is,
+// every store of the title's into it faults, is done beside the guards
+// (`crate::titlewrite::store_caught`, the block stays read-only and is told
+// as written) and is noted by its instruction, record by record. The next
+// look of the fallback at the block then names the instruction that wrote
+// each missed record: the one to hook. [`CATCHES`] blocks at a time, for
+// [`CATCH_FRAMES`] frames each, at most [`CATCH_STORES`] stores a block (a
+// fault each, some microseconds), a block every [`CATCH_EVERY`] frames.
+
+/// Blocks caught at a time.
+const CATCHES: usize = 2;
+/// Frames a block stays caught.
+const CATCH_FRAMES: u64 = 2;
+/// Stores done beside the guards in a caught block, at most; then it is
+/// opened by its next fault as any other.
+const CATCH_STORES: u32 = 2048;
+/// Frames from one block's catching to the next's.
+const CATCH_EVERY: u64 = 8;
+/// Records of a block.
+const RECORDS: usize = crate::watch::PAGE / 32;
+
+/// A block being caught.
+struct Catch {
+    /// Its number + 1 (0: none, `u64::MAX`: being made ready).
+    block: AtomicU64,
+    /// The frame it was caught in.
+    armed: AtomicU64,
+    /// Stores done beside the guards in it since.
+    stores: AtomicU32,
+    /// The heap's first record whose first byte lies in the block.
+    first: AtomicU64,
+    /// By record from `first` on: the instruction that stored into it last (0: none).
+    by_record: [AtomicU64; RECORDS],
+}
+
+static CATCH: [Catch; CATCHES] = [const {
+    Catch {
+        block: AtomicU64::new(0),
+        armed: AtomicU64::new(0),
+        stores: AtomicU32::new(0),
+        first: AtomicU64::new(0),
+        by_record: [const { AtomicU64::new(0) }; RECORDS],
+    }
+}; CATCHES];
+
+/// Blocks being caught now (the fault handler's first look), and the frame
+/// the last one was caught in.
+static CAUGHT_NOW: AtomicU64 = AtomicU64::new(0);
+static LAST_CAUGHT: AtomicU64 = AtomicU64::new(0);
+
+/// Since the start: blocks caught, stores done beside the guards in them,
+/// stores the catcher could not do (noted, the block opened), missed
+/// records whose own writer was caught.
+static CAUGHT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Since the start: the missed records by the instruction that stored into them.
+static OWN_WRITERS: std::sync::Mutex<std::collections::BTreeMap<String, u64>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn catch_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| on() && std::env::var_os("VICTORY_PORT_DESCRIPTORS_CATCH").is_none_or(|v| v != "0"))
+}
+
+/// The heap's record that holds the byte at `at`, from its start `start`.
+fn record_of(at: u64, start: u64) -> u64 {
+    (at - start) / 32
+}
+
+/// The block of the heap's memory being caught that holds `at`, if any.
+fn catch_of(at: u64) -> Option<&'static Catch> {
+    let block = at / crate::watch::PAGE as u64 + 1;
+    CATCH.iter().find(|c| c.block.load(Acquire) == block)
+}
+
+/// Catches the block of the record at `handle`, if the catcher is on, a
+/// place is free and the last was caught [`CATCH_EVERY`] frames ago or more.
+fn arm(handle: u64, frame: u64) {
+    if catch_on() {
+        arm_now(handle, frame);
+    }
+}
+
+/// [`arm`] without the switch.
+fn arm_now(handle: u64, frame: u64) {
+    let last = LAST_CAUGHT.load(Relaxed);
+    if last != 0 && frame < last + CATCH_EVERY || catch_of(handle).is_some() {
+        return;
+    }
+    let start = MARKS.start.load(Relaxed);
+    let block = handle / crate::watch::PAGE as u64;
+    for c in &CATCH {
+        if c.block.compare_exchange(0, u64::MAX, AcqRel, Relaxed).is_err() {
+            continue;
+        }
+        if LAST_CAUGHT.swap(frame.max(1), AcqRel) != last {
+            // Another thread caught one meanwhile.
+            c.block.store(0, Release);
+            return;
+        }
+        c.stores.store(0, Relaxed);
+        c.armed.store(frame, Relaxed);
+        c.by_record.iter().for_each(|r| r.store(0, Relaxed));
+        c.first.store((block * crate::watch::PAGE as u64).saturating_sub(start).div_ceil(32), Relaxed);
+        c.block.store(block + 1, Release);
+        CAUGHT_NOW.fetch_add(1, Relaxed);
+        CAUGHT[0].fetch_add(1, Relaxed);
+        return;
+    }
+}
+
+/// Lets go of the blocks caught [`CATCH_FRAMES`] frames ago (once a frame,
+/// by [`to_check`]).
+fn let_go_caught(frame: u64) {
+    for c in &CATCH {
+        let block = c.block.load(Acquire);
+        if block != 0 && block != u64::MAX && frame >= c.armed.load(Relaxed) + CATCH_FRAMES {
+            c.block.store(0, Release);
+            CAUGHT_NOW.fetch_sub(1, Relaxed);
+        }
+    }
+}
+
+/// For the fault handler (`crate::watch`): whether a write at `at` is in a
+/// block being caught that may take more stores.
+pub(crate) fn catching(at: usize) -> bool {
+    if CAUGHT_NOW.load(Relaxed) == 0 {
+        return false;
+    }
+    let (start, len) = (MARKS.start.load(Relaxed), MARKS.len.load(Relaxed));
+    let at = at as u64;
+    at >= start && at < start + len && catch_of(at).is_some_and(|c| c.stores.load(Relaxed) < CATCH_STORES)
+}
+
+/// The catcher did a store of `size` bytes at `at` by the instruction at `rip`.
+pub(crate) fn caught(at: usize, size: usize, rip: usize) {
+    CAUGHT[1].fetch_add(1, Relaxed);
+    note_store(at as u64, size.max(1) as u64, rip as u64, true);
+}
+
+/// A store the catcher could not do: its instruction is noted for the record
+/// at `at` (the block is opened then, and the later ones go unseen).
+pub(crate) fn caught_not_done(at: usize, rip: usize) {
+    CAUGHT[2].fetch_add(1, Relaxed);
+    note_store(at as u64, 1, rip as u64, false);
+}
+
+fn note_store(at: u64, size: u64, rip: u64, counted: bool) {
+    let Some(c) = catch_of(at) else { return };
+    if counted {
+        c.stores.fetch_add(1, Relaxed);
+    }
+    let start = MARKS.start.load(Relaxed);
+    if at < start {
+        return;
+    }
+    let first = c.first.load(Relaxed);
+    for record in record_of(at, start)..=record_of(at + size - 1, start) {
+        if let Some(slot) = record.checked_sub(first).and_then(|r| c.by_record.get(r as usize)) {
+            slot.store(rip, Relaxed);
+        }
+    }
+}
+
+/// The instruction that stored into the record at `handle` last, if its
+/// block is being caught and the catcher saw it.
+fn own_writer(handle: u64) -> Option<usize> {
+    let c = catch_of(handle)?;
+    let start = MARKS.start.load(Relaxed);
+    let record = record_of(handle, start).checked_sub(c.first.load(Relaxed))?;
+    let rip = c.by_record.get(record as usize)?.load(Relaxed);
+    (rip != 0).then_some(rip as usize)
+}
+
+/// For a test of the fault handler (`crate::watch`): `f` with the marked
+/// heap at `[start, start + len)` and its first block caught; then as before.
+#[cfg(test)]
+pub(crate) fn with_caught_heap<R>(start: u64, len: u64, f: impl FnOnce() -> R) -> R {
+    let _turn = tests::SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (was_start, was_len) = (MARKS.start.load(Relaxed), MARKS.len.load(Relaxed));
+    MARKS.start.store(start, Relaxed);
+    MARKS.len.store(len, Relaxed);
+    LAST_CAUGHT.store(0, Relaxed);
+    arm_now(start, 1_000);
+    let out = f();
+    let_go_caught(u64::MAX / 2);
+    LAST_CAUGHT.store(0, Relaxed);
+    MARKS.start.store(was_start, Relaxed);
+    MARKS.len.store(was_len, Relaxed);
+    out
+}
+
+/// [`own_writer`], for that test.
+#[cfg(test)]
+pub(crate) fn own_writer_for_test(handle: u64) -> Option<usize> {
+    own_writer(handle)
+}
+
+/// An instruction that wrote a record itself: the title's offset, or the
+/// module (or memory) it is in.
+fn own_name(rip: usize, base: usize, size: usize) -> String {
+    if rip >= base && rip < base + size {
+        return format!("title+{:#x}", rip - base);
+    }
+    writer_name(rip, base, size)
 }
 
 /// The title's instructions that write the frame allocator's own
@@ -726,6 +958,19 @@ pub(crate) fn line(frames: f64) {
         MISSED_ALL.load(Relaxed),
         if writers.is_empty() { "none".into() } else { writers }
     );
+    if catch_on() {
+        let own = {
+            let by = OWN_WRITERS.lock().unwrap_or_else(|e| e.into_inner());
+            let mut v: Vec<(&String, &u64)> = by.iter().collect();
+            v.sort_by(|a, b| b.1.cmp(a.1));
+            v.iter().take(10).map(|(w, n)| format!("{w} {n}")).collect::<Vec<_>>().join(", ")
+        };
+        let [blocks, done, not_done, found] = CAUGHT.each_ref().map(|n| n.load(Relaxed));
+        tracing::info!(
+            "renderer port 2's catcher (VICTORY_PORT_DESCRIPTORS_CATCH), since the start: {blocks} blocks caught, {done} stores done beside the guards in them, {not_done} it could not do; {found} missed view records whose own store it saw, by instruction: {}",
+            if own.is_empty() { "none yet".into() } else { own }
+        );
+    }
 }
 
 #[cfg(test)]
@@ -733,7 +978,47 @@ mod tests {
     use super::*;
 
     /// The marked heap is one for the process: its tests one at a time.
-    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(crate) static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// A caught block takes stores up to its share, notes each record's last
+    /// writer (a store over two records notes both), lets go after its
+    /// frames, and the next block is caught no sooner than it may be.
+    #[test]
+    fn the_catcher_notes_each_records_own_writer() {
+        let _turn = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        const P: u64 = crate::watch::PAGE as u64;
+        let start = 0x7f00_0000_0000_u64;
+        let (was_start, was_len) = (MARKS.start.load(Relaxed), MARKS.len.load(Relaxed));
+        MARKS.start.store(start, Relaxed);
+        MARKS.len.store(64 * P, Relaxed);
+        let record = start + 3 * P + 5 * 32;
+        arm_now(record, 100);
+        assert!(catching((start + 3 * P + 64) as usize) && !catching((start + 4 * P) as usize));
+        assert_eq!(own_writer(record), None);
+        caught((record + 8) as usize, 8, 0x1234);
+        assert_eq!(own_writer(record), Some(0x1234));
+        // Over the end of record 5 into record 6.
+        caught((record + 24) as usize, 16, 0x5678);
+        assert_eq!((own_writer(record), own_writer(record + 32)), (Some(0x5678), Some(0x5678)));
+        caught_not_done((record + 64) as usize, 0x9abc);
+        assert_eq!(own_writer(record + 64), Some(0x9abc));
+        // Too soon for another block.
+        arm_now(start + 9 * P, 101);
+        assert!(!catching((start + 9 * P) as usize));
+        for _ in 0..CATCH_STORES {
+            caught((record + 96) as usize, 4, 1);
+        }
+        assert!(!catching(record as usize), "a block past its share opens as any other");
+        let_go_caught(100 + CATCH_FRAMES);
+        assert_eq!(own_writer(record), None);
+        assert_eq!(CAUGHT_NOW.load(Relaxed), 0);
+        arm_now(start + 9 * P, 100 + CATCH_EVERY);
+        assert!(catching((start + 9 * P) as usize));
+        let_go_caught(200);
+        LAST_CAUGHT.store(0, Relaxed);
+        MARKS.start.store(was_start, Relaxed);
+        MARKS.len.store(was_len, Relaxed);
+    }
 
     /// The time cap gives the pages that fit, within the fewest and the page
     /// budget; no cap, or no time known yet, gives the page budget.
