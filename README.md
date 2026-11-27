@@ -238,6 +238,19 @@ fork's `UP_QUEUE`, `SUBMIT_FRAMES=2`, `SUBMIT_DEPTH=128` and `PLACED_ORDER`.
   fill DDR4-3600 (copies 21.4 GB/s on one thread, 22.1 on two, 18.3 on six;
   compares 19.3, 22.1, 19.4). Big copies and snapshot compares are cut into at
   most three pieces of work instead of spreading over six threads.
+- **Clamp barriers** (`indirect.rs`, `indirect/batch.rs`, `host/rec.rs`): a
+  clamp's pass no longer ends with a second wait for every shader write (only
+  the next pass reads the budget, and every pass begins with that wait). The
+  leading wait goes through the list's barrier joiner, which keeps one such
+  wait per joined call; the launchers set `VICTORY_JOIN_BARRIERS=1`. The
+  leading wait stays global: the title writes the arguments through other
+  resources over the same memory.
+- **Port 2's missed records:** the three title instructions most often named
+  as a missed record's block writer (+0x18849c, +0x4e9b4e2, +0x49478d) write
+  the frame allocator's bookkeeping (list nodes, block footers, a 0x40-byte
+  object), not view records: they are the block's first write after it was
+  guarded. Not hooked; the log says so beside them, and writers outside the
+  title are named `<module>+<offset>`.
 
 Launchers: `Run VIctory 9070XT (No RT).bat` (the one to play), `(No RT,
 strict order)` (ordering alone, to compare the picture), `(No RT, 1080p)`,
