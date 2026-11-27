@@ -581,7 +581,7 @@ pub(crate) fn sync_heaps() {
                 }
                 out.ns[2] += since(at);
                 if let Some(began) = checking {
-                    crate::port_descriptors::CHECKED[4].fetch_add(since(began), Relaxed);
+                    crate::port_descriptors::checked(since(began));
                 }
             }
             *found[n].lock().unwrap_or_else(|e| e.into_inner()) = out;

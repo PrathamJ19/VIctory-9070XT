@@ -262,6 +262,48 @@ fn every_of(spec: Option<&str>) -> u64 {
     spec.and_then(|v| v.trim().parse().ok()).unwrap_or(8u64).max(1)
 }
 
+/// Milliseconds of our threads' time the fallback may take a frame
+/// (`VICTORY_PORT_DESCRIPTORS_CHECK_MS=<ms>`; unset or 0: no cap, the page
+/// budget alone). The pages a frame follow from the time a page took lately
+/// ([`pages_for`]), never more than [`check_budget`]. Every written page at
+/// once was 13-19 ms a frame of the records' threads (run f048390), which
+/// the pass over the heap's buffer views waits for on the same threads, and
+/// the submitting thread after it.
+fn check_ms() -> f64 {
+    static MS: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("VICTORY_PORT_DESCRIPTORS_CHECK_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|ms| ms.is_finite() && *ms > 0.0)
+            .unwrap_or(0.0)
+    })
+}
+
+/// The pages a frame that fit in `cap_ns` at `ns_a_page` (0: not known yet),
+/// at least [`FEWEST`], at most `budget`.
+fn pages_for(cap_ns: f64, ns_a_page: f64, budget: usize) -> usize {
+    if cap_ns <= 0.0 || ns_a_page <= 0.0 {
+        return budget;
+    }
+    ((cap_ns / ns_a_page) as usize).max(FEWEST).min(budget)
+}
+
+/// The fewest pages a frame under the cap: the fallback goes on round the heap.
+const FEWEST: usize = 8;
+
+/// Since the start: nanoseconds of the fallback's pages ([`checked`]).
+static CHECK_NS_ALL: AtomicU64 = AtomicU64::new(0);
+
+/// A page of the fallback was looked at in `ns`.
+pub(crate) fn checked(ns: u64) {
+    CHECKED[4].fetch_add(ns, Relaxed);
+    CHECK_NS_ALL.fetch_add(ns, Relaxed);
+}
+
+/// The pages a frame [`to_check`] gave last (for the frame line).
+static BUDGET: AtomicU64 = AtomicU64::new(0);
+
 /// The fallback's pages: those the watch said were written, not looked at yet;
 /// the frame it last asked in, and the frame it last looked in.
 struct Fallback {
@@ -270,9 +312,15 @@ struct Fallback {
     looked: u64,
     /// The page it goes on from (round the heap).
     next: usize,
+    /// The pages its last look gave, and [`CHECK_NS_ALL`] then.
+    gave: usize,
+    ns_then: u64,
+    /// Nanoseconds a page lately (a mean that follows the last looks).
+    ns_a_page: f64,
 }
 
-static FALLBACK: std::sync::Mutex<Fallback> = std::sync::Mutex::new(Fallback { pages: std::collections::BTreeSet::new(), asked: 0, looked: 0, next: 0 });
+static FALLBACK: std::sync::Mutex<Fallback> =
+    std::sync::Mutex::new(Fallback { pages: std::collections::BTreeSet::new(), asked: 0, looked: 0, next: 0, gave: 0, ns_then: 0, ns_a_page: 0.0 });
 
 /// Whether the fallback is whole: every written page, at every sync of the
 /// heaps (several a frame), as the layer looked before the port.
@@ -319,8 +367,17 @@ pub(crate) fn to_check(frame: u64) -> Vec<usize> {
         return Vec::new();
     }
     f.looked = frame;
+    // What the last look's pages took (they were all looked at by now: the
+    // sync that took them waited for its threads).
+    let ns_now = CHECK_NS_ALL.load(Relaxed);
+    if f.gave > 0 {
+        let a_page = ns_now.saturating_sub(f.ns_then) as f64 / f.gave as f64;
+        f.ns_a_page = if f.ns_a_page == 0.0 { a_page } else { 0.75 * f.ns_a_page + 0.25 * a_page };
+    }
+    let budget = pages_for(check_ms() * 1e6, f.ns_a_page, check_budget());
+    BUDGET.store(budget.min(u64::MAX as usize) as u64, Relaxed);
     let mut out = Vec::new();
-    while out.len() < check_budget() {
+    while out.len() < budget {
         let from = f.next;
         let Some(&page) = f.pages.range(from..).next().or_else(|| f.pages.iter().next()) else {
             break;
@@ -331,6 +388,8 @@ pub(crate) fn to_check(frame: u64) -> Vec<usize> {
     }
     CHECKED[0].fetch_add(out.len() as u64, Relaxed);
     BACKLOG.store(f.pages.len() as u64, Relaxed);
+    f.gave = out.len();
+    f.ns_then = ns_now;
     out
 }
 
@@ -627,7 +686,7 @@ pub(crate) fn line(frames: f64) {
     };
     tracing::info!(
         "renderer port 2 (VICTORY_PORT_DESCRIPTORS=1) per frame: {:.0} slots told (of them {:.0} marked by our calls, the rest by the title's {} patched stores) in {:.1} takings, {:.3} ms taking; \
-         of the title's memcpy/memmove calls into the heap {:.0}, {:.0} records they marked; its own memcpy's table copies {:.0}, {:.0} slots they marked; fallback: {:.1} pages looked at whole, {:.2} view records no store told of ({:.2} of them of draws' tables), {:.0} other records changed, {:.1} told and not taken yet, {:.2} ms, {} written pages left for later looks; \
+         of the title's memcpy/memmove calls into the heap {:.0}, {:.0} records they marked; its own memcpy's table copies {:.0}, {:.0} slots they marked; fallback: {:.1} pages looked at whole, {:.2} view records no store told of ({:.2} of them of draws' tables), {:.0} other records changed, {:.1} told and not taken yet, {:.2} ms (a budget of {} pages, VICTORY_PORT_DESCRIPTORS_CHECK_MS), {} written pages left for later looks; \
          since the start: {} slots told ({} by our calls), {} pages looked at, {} view records missed; their writers: {}",
         taken as f64 / frames,
         ours as f64 / frames,
@@ -644,6 +703,7 @@ pub(crate) fn line(frames: f64) {
         other as f64 / frames,
         pending as f64 / frames,
         check_ns as f64 / 1e6 / frames,
+        BUDGET.load(Relaxed),
         BACKLOG.load(Relaxed),
         ALL[0].load(Relaxed),
         ALL[1].load(Relaxed),
@@ -659,6 +719,17 @@ mod tests {
 
     /// The marked heap is one for the process: its tests one at a time.
     static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// The time cap gives the pages that fit, within the fewest and the page
+    /// budget; no cap, or no time known yet, gives the page budget.
+    #[test]
+    fn the_time_cap_gives_the_pages_that_fit() {
+        assert_eq!(pages_for(0.0, 80_000.0, 1024), 1024);
+        assert_eq!(pages_for(4e6, 0.0, 1024), 1024);
+        assert_eq!(pages_for(4e6, 80_000.0, 1024), 50);
+        assert_eq!(pages_for(4e6, 80_000.0, 16), 16);
+        assert_eq!(pages_for(1e5, 80_000.0, 1024), FEWEST);
+    }
 
     /// A missed record's writer is named: the title's offset (and what a
     /// bookkeeping store writes), a module and its offset, or the

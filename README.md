@@ -226,7 +226,17 @@ fork's `UP_QUEUE`, `SUBMIT_FRAMES=2`, `SUBMIT_DEPTH=128` and `PLACED_ORDER`.
 - `VICTORY_PORT_COPIES=1` (upstream 4da7c0b, 8eaf2dc, 4aeb6d0): the title's
   own table copies into its view heap mark their slots, so fewer slots show
   an older view until port 2's fallback finds them. The launchers also set
-  `VICTORY_PORT_DESCRIPTORS_CHECK=32` (32 heap pages a frame instead of 16).
+  `VICTORY_PORT_DESCRIPTORS_CHECK=1024` with `EVERY=1` and
+  `VICTORY_PORT_DESCRIPTORS_CHECK_MS=4`: the fallback looks at the written
+  heap pages once a frame, as many as fit in 4 ms of our threads by what a
+  page took lately (every page was 13-19 ms a frame in run f048390, on the
+  threads the heap's buffer-view pass needs too; the frame went from 71 to
+  84 ms). The frame line gives the pages of the budget.
+- `VICTORY_GUARD_HOT=100` (launchers): with renderer port 6, a block the
+  title writes again soon after each guarding rests unguarded up to 100 ms
+  instead of 3 ms, so it costs a look at its bytes at refreshes, not a fault
+  and two protection changes every frame (708 faults and 1,755 blocks made
+  read-only a frame in run f048390).
 - **Copies on DDR4** (`safecopy.rs`): on the 5950X with DDR4-3600, from
   4 KiB to 512 KiB pieces the library's copy and `rep movsb` both ran at
   12-13 GB/s (each destination line is read before it is stored into), and
