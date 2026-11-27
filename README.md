@@ -241,6 +241,24 @@ fork's `UP_QUEUE`, `SUBMIT_FRAMES=2`, `SUBMIT_DEPTH=128` and `PLACED_ORDER`.
   instead of 3 ms, so it costs a look at its bytes at refreshes, not a fault
   and two protection changes every frame (708 faults and 1,755 blocks made
   read-only a frame in run f048390).
+- **Windows of a stretch** (`VICTORY_WINDOW_RUNS`, on with renderer port 1;
+  `0` turns it off): 5,502 windows a run were refused in place because
+  their 4 MiB cell was not one stretch of a section (pages unmapped, or
+  shown from elsewhere) and were copied whole. An ask with a length that
+  lies in one stretch of such a cell now gets a window of that stretch, cut
+  to the cell and placed in the title's memory like a cell that is one
+  stretch. Asks without a length, asks over more than one stretch, and
+  windows made already stay as they were. Port 1's line counts the
+  refusals by layout and the windows of a stretch placed or copied. With
+  port 1 on, the in-place census (which copies could be in place, and how;
+  for cells with holes or scattered pages, their stretches) is logged 120
+  and 300 seconds into the run without `VICTORY_INPLACE_PROBE`.
+- **One buffer over scattered pages is not possible**: the test
+  `inplace::reserved_probe` (run by name, no game) maps tiles of a reserved
+  buffer onto a heap opened from a view of a section, or from the section
+  whole. The D3D12 runtime refuses both and removes the device
+  (`DXGI_ERROR_INVALID_CALL`), on every card; onto a heap of ours the same
+  calls pass.
 - **Copies on DDR4** (`safecopy.rs`): on the 5950X with DDR4-3600, from
   4 KiB to 512 KiB pieces the library's copy and `rep movsb` both ran at
   12-13 GB/s (each destination line is read before it is stored into), and

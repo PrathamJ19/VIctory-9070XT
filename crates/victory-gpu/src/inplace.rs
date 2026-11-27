@@ -54,7 +54,8 @@ const K64: usize = 64 << 10;
 const MEM_WRITE_WATCH: u32 = 0x20_0000;
 
 /// `VICTORY_INPLACE_PROBE`: 0 (unset) nothing; 1 the probe on memory of
-/// its own at the first sweep, and the census 30 and 150 seconds later;
+/// its own at the first sweep, and the census 120 and 300 seconds later
+/// (the census alone with renderer port #1 on, the probe at 0);
 /// 2 also opens one part of the title's own memory for a moment at the
 /// first census.
 pub(crate) fn probe_level() -> u8 {
@@ -1163,16 +1164,55 @@ fn kind_of(at: usize, len: usize, known: &mut Vec<(usize, usize)>) -> usize {
     }
 }
 
+/// Of `[at, at + len)`: the stretches of views in it (views that follow
+/// one another in memory and in one section alike), the bytes they show,
+/// and the longest stretch's bytes in it.
+fn runs_in(views: &BTreeMap<usize, (usize, usize, u64)>, at: usize, len: usize) -> (u64, u64, u64) {
+    let end = at + len;
+    let (mut runs, mut shown, mut longest) = (0u64, 0u64, 0u64);
+    // (Section, address less offset, from, to.)
+    let mut current: Option<(usize, i128, usize, usize)> = None;
+    let mut close = |run: Option<(usize, i128, usize, usize)>| {
+        if let Some((_, _, from, to)) = run {
+            runs += 1;
+            longest = longest.max((to - from) as u64);
+        }
+    };
+    let first = views.range(..=at).next_back().filter(|(base, view)| *base + view.0 > at).map_or(at, |(base, _)| *base);
+    for (&a, &(n, section, offset)) in views.range(first..end) {
+        let (from, to) = (a.max(at), (a + n).min(end));
+        if to <= from {
+            continue;
+        }
+        shown += (to - from) as u64;
+        let delta = a as i128 - offset as i128;
+        match current {
+            Some((s, d, f, t)) if s == section && d == delta && t == from => current = Some((s, d, f, to)),
+            _ => {
+                close(current);
+                current = Some((section, delta, from, to));
+            }
+        }
+    }
+    close(current);
+    (runs, shown, longest)
+}
+
 /// The census lines for `spans` (start, bytes, whether a window outside
 /// buffers).
 fn census_of(spans: &[(u64, u64, bool)]) -> Vec<String> {
     let mut known = Vec::new();
     let (mut buffers, mut windows) = (Tally::default(), Tally::default());
+    // Windows of view memory that is not one run: what their stretches are.
+    let mut split = Vec::new();
     for &(start, len, window) in spans {
         let kind = kind_of(start as usize, len as usize, &mut known);
         let tally = if window { &mut windows } else { &mut buffers };
         tally.0[kind].0 += 1;
         tally.0[kind].1 += len;
+        if window && matches!(kind, 2 | 3) {
+            split.push((start as usize, len as usize));
+        }
     }
     let mut lines = Vec::new();
     for (name, tally) in [("title buffers", buffers), ("windows outside buffers", windows)] {
@@ -1185,6 +1225,25 @@ fn census_of(spans: &[(u64, u64, bool)]) -> Vec<String> {
         }
     }
     let v = views();
+    if !split.is_empty() {
+        let (mut stretches, mut shown, mut whole, mut longest, mut one) = (0, 0, 0, 0, 0);
+        for &(at, len) in &split {
+            let (n, bytes, most) = runs_in(&v.views, at, len);
+            stretches += n;
+            shown += bytes;
+            whole += len as u64;
+            longest = longest.max(most);
+            one += u64::from(n == 1);
+        }
+        lines.push(format!(
+            "census,   their stretches (windows with holes or scattered pages, VICTORY_WINDOW_RUNS makes asks in one of them a window of it): {} windows, \
+             {stretches} stretches, {} MB shown of {} MB, the longest {} KiB; {one} windows of one stretch and holes",
+            split.len(),
+            shown >> 20,
+            whole >> 20,
+            longest >> 10
+        ));
+    }
     let (count, bytes) = (v.views.len(), v.views.values().map(|view| view.0 as u64).sum::<u64>());
     let pages = v.views.values().filter(|view| view.0 == K64).count();
     let big = v.views.values().map(|view| view.0).max().unwrap_or(0);
@@ -1263,14 +1322,17 @@ fn real_part(spans: &[(u64, u64, bool)]) -> Vec<String> {
 }
 
 /// Called once a second by the thread that submits, before a submission
-/// (`host::sweep`): with [`probe_level`], the probe at the first call, the
-/// census (on a thread of its own: it asks Windows about every copy) 30
-/// and 150 seconds later.
+/// (`host::sweep`): with [`probe_level`], the probe at the first call; the
+/// census (on a thread of its own: it asks Windows about every copy) 120
+/// and 300 seconds later, also with renderer port #1 alone (then in the
+/// world, past the menus).
 pub(crate) fn tick() {
     if level() > 0 {
         say();
     }
-    if probe_level() == 0 {
+    // The census without the probe with renderer port #1: what of the
+    // memory with copies could be in place, and how.
+    if probe_level() == 0 && !crate::port::on() {
         return;
     }
     static STARTED: AtomicU64 = AtomicU64::new(0);
@@ -1278,6 +1340,9 @@ pub(crate) fn tick() {
     let now = crate::host::now_ms().max(1);
     let started = match STARTED.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed) {
         Ok(_) => {
+            if probe_level() == 0 {
+                return;
+            }
             let Some(host) = crate::host::host() else {
                 return;
             };
@@ -1293,8 +1358,8 @@ pub(crate) fn tick() {
         Err(started) => started,
     };
     let due = match DONE.load(Ordering::Relaxed) {
-        0 => now >= started + 30_000,
-        1 => now >= started + 150_000,
+        0 => now >= started + 120_000,
+        1 => now >= started + 300_000,
         _ => false,
     };
     if due {
@@ -1525,5 +1590,321 @@ pub(crate) mod tests {
             views_gone(view as usize, 3 * K64);
             mem::VirtualFree(base as *mut c_void, 0, mem::MEM_RELEASE);
         }
+    }
+}
+
+/// On the card, without the title: whether one reserved buffer can show
+/// title-like view memory whose 64 KiB pages are scattered and holed, its
+/// tiles mapped (`UpdateTileMappings`) onto a heap opened from a view of
+/// ours of the section, as renderer port #1 opens a stretch, and the device
+/// lives. `crate::port` says a tile mapping into such a heap removed the
+/// device once; this is the test that says whether it does here.
+///
+/// What it found (2026-11-27, software adapter, the D3D12 runtime's own
+/// rules, which hold for every card): the mapping is refused and the device
+/// removed (`DXGI_ERROR_INVALID_CALL`) for a heap opened on a view of ours
+/// (`OpenExistingHeapFromAddress1`), with or without the buffer made for
+/// heaps shared across adapters (`VICTORY_INPLACE_TEST_PLAIN=1` leaves that
+/// off), and for the section opened whole (`VICTORY_INPLACE_TEST_SECTION=1`,
+/// `OpenExistingHeapFromFileMapping`); the same calls onto a heap of ours
+/// pass ([`reserved_tiles_onto_a_heap_of_ours`]). So scattered or holed view
+/// memory cannot be one buffer of the title's pages: what is in place is a
+/// stretch of one section at a time (`crate::shadow` `run_key`).
+///
+/// Run by name, alone, no game needed:
+/// `cargo test -p victory-gpu --release --features diagnostics -- --ignored reserved_tiles --nocapture`
+///
+/// On the software adapter unless `VICTORY_INPLACE_TEST_CARD=1`; on the
+/// card only with the D3D12 debug layer (the optional feature "Graphics
+/// Tools"), whose messages are printed after every step, and it stops at
+/// the first error or lost device, naming the step.
+#[cfg(test)]
+mod reserved_probe {
+    use super::*;
+
+    const PAGES: usize = 8;
+
+    struct Probe {
+        rig: Rig,
+        messages: Option<ID3D12InfoQueue>,
+        card: bool,
+    }
+
+    fn on_card() -> bool {
+        std::env::var_os("VICTORY_INPLACE_TEST_CARD").is_some_and(|v| v == "1")
+    }
+
+    impl Probe {
+        fn new() -> Option<Probe> {
+            let card = on_card();
+            // SAFETY: plain object creation on a device of the test's own.
+            let device = unsafe {
+                // The debug layer wherever Windows has it, before the device.
+                let mut layer: Option<ID3D12Debug> = None;
+                let layered = D3D12GetDebugInterface(&mut layer).is_ok() && layer.is_some();
+                layer.iter().for_each(|l| l.EnableDebugLayer());
+                if card {
+                    if !layered {
+                        eprintln!("no D3D12 debug layer (Windows optional feature \"Graphics Tools\"): not run on the card without it");
+                        return None;
+                    }
+                    let mut device: Option<ID3D12Device> = None;
+                    D3D12CreateDevice(None, windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
+                    device?
+                } else {
+                    super::tests::warp()?
+                }
+            };
+            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+            // SAFETY: a plain query into a struct of its size.
+            unsafe { device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, (&raw mut options).cast(), size_of_val(&options) as u32) }.ok()?;
+            let messages = device.cast::<ID3D12InfoQueue>().ok();
+            eprintln!(
+                "reserved tiles over title-like memory, {}: tiled resources tier {}, debug layer {}",
+                if card { "ON THE CARD" } else { "on the software adapter" },
+                options.TiledResourcesTier.0,
+                if messages.is_some() { "on" } else { "off" }
+            );
+            if options.TiledResourcesTier.0 < 2 {
+                eprintln!("tiled resources tier 2 is needed (unmapped tiles read zeros): not run");
+                return None;
+            }
+            if device.cast::<ID3D12Device13>().is_err() {
+                eprintln!("no ID3D12Device13: parts of an allocation cannot be opened; not run");
+                return None;
+            }
+            Some(Probe { rig: Rig::new(&device).ok()?, messages, card })
+        }
+
+        /// Prints the debug layer's messages; the first error's text.
+        fn said(&self) -> Option<String> {
+            let queue = self.messages.as_ref()?;
+            let mut first = None;
+            // SAFETY: each message is read into a buffer of the size the
+            // queue reports, then the queue is emptied.
+            unsafe {
+                for i in 0..queue.GetNumStoredMessages() {
+                    let mut size = 0;
+                    if queue.GetMessage(i, None, &mut size).is_err() || size == 0 {
+                        continue;
+                    }
+                    let mut buffer = vec![0u64; size.div_ceil(8)];
+                    let message = buffer.as_mut_ptr().cast::<D3D12_MESSAGE>();
+                    if queue.GetMessage(i, Some(message), &mut size).is_ok() {
+                        let m = &*message;
+                        let text = String::from_utf8_lossy(std::slice::from_raw_parts(m.pDescription, m.DescriptionByteLength));
+                        let text = text.trim_end_matches('\0');
+                        eprintln!("D3D12 says (severity {}, id {}): {text}", m.Severity.0, m.ID.0);
+                        if m.Severity.0 <= D3D12_MESSAGE_SEVERITY_ERROR.0 && first.is_none() {
+                            first = Some(text.to_owned());
+                        }
+                    }
+                }
+                queue.ClearStoredMessages();
+            }
+            first
+        }
+
+        /// Stops the test, naming the step, at a lost device or an error
+        /// of the debug layer.
+        fn check(&self, step: &str) {
+            let error = self.said();
+            // SAFETY: a plain query.
+            let removed = unsafe { self.rig.device.GetDeviceRemovedReason() };
+            assert!(removed.is_ok(), "{step}: the device was removed ({removed:?})");
+            assert!(error.is_none(), "{step}: the debug layer said {error:?}");
+            eprintln!("  ok: {step}");
+        }
+
+        /// Maps tile `tile` of `buffer` onto page `page` of `heap` (`None`:
+        /// no memory, as a page the title has not mapped).
+        fn map(&self, buffer: &ID3D12Resource, heap: &ID3D12Heap, tile: u32, page: Option<u32>) {
+            let at = D3D12_TILED_RESOURCE_COORDINATE { X: tile, Y: 0, Z: 0, Subresource: 0 };
+            let size = D3D12_TILE_REGION_SIZE { NumTiles: 1, ..Default::default() };
+            let flag = if page.is_some() { D3D12_TILE_RANGE_FLAG_NONE } else { D3D12_TILE_RANGE_FLAG_NULL };
+            let start = page.unwrap_or(0);
+            let count = 1u32;
+            // SAFETY: a live reserved buffer and heap; one region of one
+            // tile on one range, the arrays living through the call.
+            unsafe {
+                self.rig.queue.UpdateTileMappings(
+                    buffer,
+                    1,
+                    Some(&raw const at),
+                    Some(&raw const size),
+                    heap,
+                    1,
+                    Some(&raw const flag),
+                    Some(&raw const start),
+                    Some(&raw const count),
+                    D3D12_TILE_MAPPING_FLAG_NONE,
+                );
+            }
+        }
+    }
+
+    /// The bytes of page `page` of the section: its number in every byte
+    /// but the first sixteen words', which count up the page.
+    fn page_bytes(page: usize) -> Vec<u8> {
+        let mut bytes = vec![page as u8 + 1; K64];
+        for (i, word) in bytes.chunks_exact_mut(4).enumerate().take(16) {
+            word.copy_from_slice(&(((page as u32) << 24) | i as u32).to_le_bytes());
+        }
+        bytes
+    }
+
+    /// The same mapping calls onto a heap of our own (what levels on demand
+    /// does): the calls themselves are well formed if this one passes.
+    #[test]
+    #[ignore = "a device of its own; run by name, alone (see the module)"]
+    fn reserved_tiles_onto_a_heap_of_ours() {
+        let _turn = (!on_card()).then(crate::indirect::tests::warp_turn);
+        let Some(mut probe) = Probe::new() else { return };
+        let mut heap: Option<ID3D12Heap> = None;
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: (PAGES * K64) as u64,
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        // SAFETY: plain creation.
+        unsafe { probe.rig.device.CreateHeap(&desc, &mut heap) }.expect("a heap of ours");
+        let heap = heap.expect("a heap of ours");
+        let mut made: Option<ID3D12Resource> = None;
+        let desc = buffer_desc((4 * K64) as u64, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        // SAFETY: plain creation.
+        unsafe { probe.rig.device.CreateReservedResource(&raw const desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made) }.expect("a reserved buffer");
+        let reserved = made.expect("a reserved buffer");
+        for (tile, page) in [Some(3), Some(0), None, Some(5)].into_iter().enumerate() {
+            probe.map(&reserved, &heap, tile as u32, page);
+        }
+        probe.rig.run(|_| {}).expect("the queue after the mappings onto a heap of ours");
+        probe.check("tiles mapped onto a heap of ours");
+        probe.rig.store(&reserved, K64 as u64, b"ours").expect("the card wrote through tile 1");
+        let got = probe.rig.fetch(&reserved, K64 as u64, 4).expect("the card read tile 1");
+        assert_eq!(got, b"ours");
+        probe.check("written and read through a tile of a heap of ours");
+    }
+
+    #[test]
+    #[ignore = "a device of its own; run by name, alone (see the module)"]
+    fn reserved_tiles_show_scattered_holed_view_memory_and_the_device_lives() {
+        let _turn = (!on_card()).then(crate::indirect::tests::warp_turn);
+        let Some(mut probe) = Probe::new() else { return };
+        let bytes = PAGES * K64;
+        let invalid = windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        // SAFETY: a section and two views of our own, all let go at the end;
+        // the title's view is committed, as the runtime commits view memory
+        // before it shows it.
+        // `VICTORY_INPLACE_TEST_SECTION=1`: the section made committed and
+        // opened whole (`OpenExistingHeapFromFileMapping`), not a view.
+        let whole = std::env::var_os("VICTORY_INPLACE_TEST_SECTION").is_some_and(|v| v == "1");
+        let kind = if whole { mem::SEC_COMMIT } else { mem::SEC_RESERVE };
+        let (section, title, ours) = unsafe {
+            let section = mem::CreateFileMappingW(invalid, std::ptr::null(), mem::PAGE_READWRITE | kind, 0, bytes as u32, std::ptr::null());
+            assert!(!section.is_null(), "no section");
+            let title = mem::MapViewOfFile(section, mem::FILE_MAP_WRITE, 0, 0, bytes).Value.cast::<u8>();
+            assert!(!title.is_null(), "no view of the section");
+            assert!(!mem::VirtualAlloc(title.cast(), bytes, mem::MEM_COMMIT, mem::PAGE_READWRITE).is_null(), "its pages not committed");
+            for page in 0..PAGES {
+                std::ptr::copy_nonoverlapping(page_bytes(page).as_ptr(), title.add(page * K64), K64);
+            }
+            let ours = mem::MapViewOfFile(section, mem::FILE_MAP_WRITE, 0, 0, bytes).Value.cast::<u8>();
+            assert!(!ours.is_null(), "no view of ours");
+            (section, title, ours)
+        };
+        let from = if whole { From::Section(section as usize) } else { From::Part(ours as usize, bytes) };
+        let heap = open(&probe.rig.device, from).expect("the section's pages opened as a heap");
+        probe.check(if whole { "the section opened whole as a heap" } else { "a heap opened on a view of ours of the section, as renderer port #1 opens a stretch" });
+        // Four tiles: pages 3 and 0 of the section, a hole, page 5.
+        let tiles: [Option<u32>; 4] = [Some(3), Some(0), None, Some(5)];
+        let mut made: Option<ID3D12Resource> = None;
+        // (The heap is cross-adapter shared, as for a placed buffer:
+        // `VICTORY_INPLACE_TEST_PLAIN=1` leaves the flag off, which the
+        // software adapter answers with a removed device at the mapping.)
+        let plain = std::env::var_os("VICTORY_INPLACE_TEST_PLAIN").is_some_and(|v| v == "1");
+        let cross = if plain { D3D12_RESOURCE_FLAG_NONE } else { D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER };
+        let desc = buffer_desc((tiles.len() * K64) as u64, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | cross);
+        // SAFETY: plain creation.
+        let created = unsafe { probe.rig.device.CreateReservedResource(&raw const desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made) };
+        let reserved = match (created, made) {
+            (Ok(()), Some(buffer)) => buffer,
+            (result, _) => {
+                probe.said();
+                panic!("no reserved buffer: {result:?}");
+            }
+        };
+        probe.check("a reserved buffer of four tiles");
+        for (tile, page) in tiles.iter().enumerate() {
+            probe.map(&reserved, &heap, tile as u32, *page);
+        }
+        probe.rig.run(|_| {}).expect("the queue after the mappings");
+        probe.check("tiles mapped onto the opened heap (pages 3, 0, none, 5)");
+        let got = probe.rig.fetch(&reserved, 0, tiles.len() * K64).expect("the card read the buffer");
+        probe.check("the card read all four tiles");
+        for (tile, page) in tiles.iter().enumerate() {
+            let shown = &got[tile * K64..(tile + 1) * K64];
+            match page {
+                Some(page) => assert!(shown == page_bytes(*page as usize).as_slice(), "tile {tile} does not show page {page}"),
+                None => assert!(shown.iter().all(|&b| b == 0), "the hole does not read zeros"),
+            }
+        }
+        eprintln!("  the card read each tile's page, and zeros in the hole");
+        // The card writes through a tile: the title sees it in its page.
+        probe.rig.store(&reserved, K64 as u64 + 64, b"victory tiles").expect("the card wrote through tile 1");
+        probe.rig.store(&reserved, 2 * K64 as u64, b"into the hole").expect("the card wrote into the hole");
+        probe.check("the card wrote through a tile and into the hole");
+        // SAFETY: the title's view, committed above.
+        let seen = unsafe { std::slice::from_raw_parts(title.add(64), 13) };
+        assert_eq!(seen, b"victory tiles", "the title's page 0 does not hold what the card wrote through tile 1");
+        // A shader, through a root view at tile 3 (page 5): the sum of its
+        // first two words into its third.
+        // SAFETY: a live buffer.
+        let gpu = unsafe { reserved.GetGPUVirtualAddress() } + 3 * K64 as u64;
+        probe.rig.shade(gpu).expect("a shader wrote through tile 3");
+        probe.check("a shader read and wrote through a root view at a tile");
+        // SAFETY: as above.
+        let word = |at: usize| unsafe { std::ptr::read_unaligned(title.add(5 * K64 + at).cast::<u32>()) };
+        assert_eq!(word(8), word(0).wrapping_add(word(4)), "the shader's sum is not in page 5");
+        // The title unmaps the page tile 1 showed: the tile loses it.
+        probe.map(&reserved, &heap, 1, None);
+        probe.rig.run(|_| {}).expect("the queue after the remapping");
+        let again = probe.rig.fetch(&reserved, K64 as u64, K64).expect("the card read tile 1 again");
+        probe.check("tile 1 mapped to nothing and read again");
+        assert!(again.iter().all(|&b| b == 0), "tile 1 still shows a page after it lost it");
+        eprintln!("  the card wrote, a shader wrote, and a tile let go of its page: all as the title's memory says");
+        if probe.card {
+            eprintln!("  ON THE CARD: tile mappings onto a heap opened from a view of the section work, and the device lives");
+        }
+        drop((reserved, heap));
+        // SAFETY: our own views and section, nothing opened on them now.
+        unsafe {
+            mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: ours.cast() });
+            mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: title.cast() });
+            windows_sys::Win32::Foundation::CloseHandle(section);
+        }
+    }
+}
+
+#[cfg(test)]
+mod runs_in_tests {
+    use super::*;
+
+    /// Stretches are views that follow one another in memory and in one
+    /// section alike; a hole or a jump in the section begins another.
+    #[test]
+    fn stretches_are_counted_over_holes_and_jumps() {
+        let mut views = BTreeMap::new();
+        let at = 0x7_0000_0000_usize;
+        // Pages 0-1 of section 7 at 0 and 1, a hole at 2, page 9 at 3,
+        // page 10 at 4 (follows), page 2 of section 8 at 5.
+        views.insert(at, (2 * K64, 7, 0));
+        views.insert(at + 3 * K64, (K64, 7, 9 * K64 as u64));
+        views.insert(at + 4 * K64, (K64, 7, 10 * K64 as u64));
+        views.insert(at + 5 * K64, (K64, 8, 2 * K64 as u64));
+        assert_eq!(runs_in(&views, at, 6 * K64), (3, 5 * K64 as u64, 2 * K64 as u64));
+        // From the middle of the first view: its part only.
+        assert_eq!(runs_in(&views, at + K64, 2 * K64), (1, K64 as u64, K64 as u64));
+        assert_eq!(runs_in(&views, at + 2 * K64, K64), (0, 0, 0));
     }
 }

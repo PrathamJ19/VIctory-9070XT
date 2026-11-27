@@ -6001,6 +6001,15 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
             note(shadow);
             return Some(shadow.clone());
         }
+        // A window of the stretch that holds the ask ([`run_key`]): the only
+        // windows that begin in the cell and are not the cell's.
+        if !unsized_ask && runs() && !fine() {
+            let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
+            if let Some(shadow) = holder(there, address, end).and_then(|key| map.get(&key)) {
+                note(shadow);
+                return Some(shadow.clone());
+            }
+        }
     }
     if make_aside() {
         return loose_aside(address, end, cell, named, unsized_ask, any, &note);
@@ -6029,8 +6038,84 @@ fn loose_key(map: &BTreeMap<(u64, u64), Arc<Shadow>>, address: u64, end: u64, ce
         // the ask then makes its own).
         let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
         holder(there, address, end).unwrap_or(named)
+    } else if !unsized_ask && let Some(key) = run_key(address, end, named) {
+        key
     } else {
         named
+    }
+}
+
+/// `VICTORY_WINDOW_RUNS` (on with renderer port #1; `0` turns it off): an
+/// ask with a length whose window is not one stretch of a section (some of
+/// its 64 KiB pages unmapped, or shown from elsewhere: 5,502 windows a run
+/// were refused in place so, run f048390, and copied whole, 4 MiB each)
+/// gets a window of the stretch that holds it instead, cut to its cell
+/// ([`run_key`]): placed in the title's memory like a cell that is one
+/// stretch (`crate::port`), or a copy of that stretch alone if it cannot be.
+///
+/// What stays as before: asks without a length (a root view reads on to its
+/// cell's end), asks over more than one stretch, and windows made already.
+/// The memory of a cell can then be in a window of its stretch and in the
+/// cell's copy at once, as title memory can already be in a buffer and a
+/// window: each is brought up to date from the title's bytes when a list
+/// shows it.
+fn runs() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::port::on() && std::env::var_os("VICTORY_WINDOW_RUNS").is_none_or(|v| v != "0"))
+}
+
+/// The window ([`runs`]) of an ask `[address, end)` with a length whose
+/// window `named` is not one stretch of a section: the stretch of views
+/// that holds the ask, cut to `named`, if the ask lies in one.
+fn run_key(address: u64, end: u64, named: (u64, u64)) -> Option<(u64, u64)> {
+    if !runs() || end <= address || !crate::port::wanted(named.0, named.1) {
+        return None;
+    }
+    // The cell is one stretch: placed whole, as before.
+    if crate::inplace::stretch(named.0 as usize, named.1 as usize).is_some() {
+        return None;
+    }
+    let (first, bytes, _, _) = crate::inplace::stretch(address as usize, (end - address) as usize)?;
+    run_cut((first as u64, bytes as u64), named)
+}
+
+/// The part of the stretch `(first, bytes)` that lies in the window
+/// `named`, on whole 64 KiB pages, if it is not the window itself and is no
+/// longer than a cell (what lets go of windows over a change of mappings
+/// looks a cell back).
+fn run_cut((first, bytes): (u64, u64), named: (u64, u64)) -> Option<(u64, u64)> {
+    const K64: u64 = 64 << 10;
+    let start = first.max(named.0) & !(K64 - 1);
+    let stop = (first + bytes).min(named.0 + named.1).next_multiple_of(K64).min(named.0 + named.1);
+    (stop > start && stop - start <= WINDOW && (start, stop - start) != named).then_some((start, stop - start))
+}
+
+/// Since the start: windows of a stretch ([`runs`]) placed in the title's
+/// memory and their bytes, and copied and their bytes.
+static RUN_WINDOWS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// [`RUN_WINDOWS`], for the line of renderer port #1.
+pub(crate) fn run_windows() -> [u64; 4] {
+    RUN_WINDOWS.each_ref().map(|n| n.load(Ordering::Relaxed))
+}
+
+#[cfg(test)]
+mod run_tests {
+    use super::{WINDOW, run_cut};
+
+    /// A stretch is cut to the ask's window on whole 64 KiB pages; one over
+    /// all of the window is the window (made as before), and a cut longer
+    /// than a cell is not taken.
+    #[test]
+    fn a_stretch_is_cut_to_its_window_on_whole_pages() {
+        let cell = 0xb_0f80_0000_u64;
+        let named = (cell, WINDOW);
+        assert_eq!(run_cut((cell - 0x10_0000, 0x30_0000), named), Some((cell, 0x20_0000)));
+        assert_eq!(run_cut((cell + 0x1_0000, 0x2_0000), named), Some((cell + 0x1_0000, 0x2_0000)));
+        assert_eq!(run_cut((cell + 0x3f_0000, 0x10_0000), named), Some((cell + 0x3f_0000, 0x1_0000)));
+        assert_eq!(run_cut((cell - 0x1_0000, WINDOW + 0x2_0000), named), None);
+        assert_eq!(run_cut((cell + 0x1_0000, 2 * WINDOW - 0x2_0000), (cell, 2 * WINDOW)), None);
+        assert_eq!(run_cut((cell + WINDOW, 0x1_0000), named), None);
     }
 }
 
@@ -6039,11 +6124,21 @@ fn loose_key(map: &BTreeMap<(u64, u64), Arc<Shadow>>, address: u64, end: u64, ce
 /// memory mapped, or the PC's with a side on the card). Not in [`LOOSE`]
 /// yet: the caller puts it there.
 fn loose_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
+    // (A window that is no cell, nor cells: one of a stretch, [`runs`].)
+    let run = runs() && !fine() && (start | len) % WINDOW != 0;
     // In place, if asked for and the window's memory can be opened: the
     // window is the title's own memory, with nothing to copy.
     if let Some(placed) = crate::port::place_for(start, len, true).or_else(|| crate::inplace::place_for(start, len, true)) {
         let shadow = Arc::new(Shadow::placed(placed, start, len, true));
+        if run {
+            RUN_WINDOWS[0].fetch_add(1, Ordering::Relaxed);
+            RUN_WINDOWS[1].fetch_add(len, Ordering::Relaxed);
+        }
         return Some(shadow);
+    }
+    if run {
+        RUN_WINDOWS[2].fetch_add(1, Ordering::Relaxed);
+        RUN_WINDOWS[3].fetch_add(len, Ordering::Relaxed);
     }
     // One buffer in the card's memory, filled by the CPU through the bus.
     if let Some((buffer, data)) = window_mapped_for(len) {

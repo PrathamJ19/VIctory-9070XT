@@ -33,7 +33,11 @@
 //! of ours ever runs over it (they are for copies in the card's memory:
 //! one such pass over memory shared with the PC removed the device on
 //! another tree). No tile mapping is ever made into this heap (that removes
-//! the device).
+//! the device: the D3D12 runtime refuses tile mappings onto a heap opened
+//! from an address or a section, `DXGI_ERROR_INVALID_CALL`, the test
+//! `inplace::reserved_probe`). View memory that is not one stretch is
+//! therefore never one buffer here; an ask in one stretch of it gets a
+//! window of that stretch (`crate::shadow` `run_key`).
 //!
 //! Why our own view: a heap opened from an address holds the pages it was
 //! opened on: the title could not unmap, decommit or protect them while it
@@ -56,7 +60,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows_sys::Win32::System::Memory as mem;
 
-use crate::inplace::{Placed, cover, stretch};
+use crate::inplace::{Cover, Placed, cover, stretch};
 
 const K64: u64 = 64 << 10;
 
@@ -101,6 +105,19 @@ static BOUNDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// ported memory on the CPU, their bytes, buffer copies on the CPU that
 /// touch it, their bytes.
 static STATS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
+
+/// Since the start, of the refusals for not being one stretch of a section,
+/// by the memory's layout ([`Cover`]): no view at its first byte (private
+/// memory, or nothing mapped there), views of a part of it only (holes),
+/// views of it all from more than one place (scattered pages), and one
+/// stretch that does not hold all of it or is over [`MOST`]; with their
+/// bytes.
+static REFUSED_BY: [[AtomicU64; 2]; 4] = [const { [const { AtomicU64::new(0) }; 2] }; 4];
+
+fn refused_by(kind: usize, bytes: u64) {
+    REFUSED_BY[kind][0].fetch_add(1, Ordering::Relaxed);
+    REFUSED_BY[kind][1].fetch_add(bytes, Ordering::Relaxed);
+}
 
 /// `VICTORY_PORT_WIDE=1` (with renderer port #1; off by default, an
 /// experiment for a 5950X + RX 9070 XT, where the frame is the CPU's copies
@@ -186,7 +203,17 @@ pub(crate) fn place_in(device: &ID3D12Device, start: u64, len: u64) -> Result<Pl
 /// a view of ours of the same pages.
 fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usize, String)> {
     let Some((first, bytes, section, offset)) = stretch(at as usize, (end - at) as usize) else {
-        return Err((3, format!("not one stretch of a section: {:?}", cover(at as usize, (end - at) as usize))));
+        let layout = cover(at as usize, (end - at) as usize);
+        refused_by(
+            match layout {
+                Cover::None => 0,
+                Cover::Holes => 1,
+                Cover::Scattered => 2,
+                Cover::Run(..) => 3,
+            },
+            end - at,
+        );
+        return Err((3, format!("not one stretch of a section: {layout:?}")));
     };
     // The whole stretch, kept to what may be ported: the next buffer in it
     // finds the region made.
@@ -200,9 +227,11 @@ fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usiz
         (first, bytes) = (at, end - at);
     }
     if bytes > MOST {
+        refused_by(3, end - at);
         return Err((3, format!("{bytes:#x} bytes, over the most of a region")));
     }
     if first > at || first + bytes < end || offset % K64 != 0 {
+        refused_by(3, end - at);
         return Err((3, format!("the stretch {first:#x}+{bytes:#x} does not hold it")));
     }
     // SAFETY: the section of a view the title has; the runtime keeps its
@@ -306,11 +335,18 @@ pub(crate) fn log(frames: f64) {
     }
     let s: Vec<u64> = STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
     let per: Vec<f64> = STATS[9..].iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    let by: Vec<String> = REFUSED_BY
+        .iter()
+        .zip(["with no view at their first byte", "with holes", "of scattered pages", "past their stretch"])
+        .map(|(n, what)| format!("{} {what} ({} MB)", n[0].load(Ordering::Relaxed), n[1].load(Ordering::Relaxed) >> 20))
+        .collect();
+    let runs = crate::shadow::run_windows();
     tracing::info!(
         "renderer port 1 (VICTORY_PORT_CONSTANTS=1): {} regions of the title's graphics memory in place ({} MB), {} title buffers and windows placed in them \
          (no host copy, nothing sent up or fetched back for them); per frame on the CPU: {:.0} fills read out of them ({:.1} KB), {:.1} buffer copies \
-         touching them ({:.1} KB); since the start refused: {} not one stretch of a section, {} not committed, {} by the host, {} no buffer; {} regions \
-         forgotten (other pages mapped there)",
+         touching them ({:.1} KB); since the start refused: {} not one stretch of a section ({}), {} not committed, {} by the host, {} no buffer; {} regions \
+         forgotten (other pages mapped there); windows of asks made of the stretch that holds them (VICTORY_WINDOW_RUNS), since the start: {} placed \
+         ({} MB), {} copied ({} MB)",
         s[0],
         s[1] >> 20,
         s[2],
@@ -319,10 +355,15 @@ pub(crate) fn log(frames: f64) {
         per[2],
         per[3] / 1024.0,
         s[3],
+        by.join(", "),
         s[4],
         s[5],
         s[6],
         s[7],
+        runs[0],
+        runs[1] >> 20,
+        runs[2],
+        runs[3] >> 20,
     );
 }
 
