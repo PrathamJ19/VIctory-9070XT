@@ -1517,19 +1517,51 @@ fn wide_threads() -> usize {
     })
 }
 
-fn workers() -> &'static Workers {
-    static WORKERS: std::sync::OnceLock<Workers> = std::sync::OnceLock::new();
-    static STARTED: std::sync::Once = std::sync::Once::new();
-    let workers = WORKERS.get_or_init(|| Workers {
+/// The submitting thread's own kept threads for [`wide`]
+/// (`VICTORY_SUBMIT_THREADS=<n>`, 4 if not given; 0: it shares the others).
+/// Its refreshes (some 20 ms a frame of it waiting, run c5a9b0d) went into
+/// the one queue behind the list threads' texture refreshes and the other
+/// work spread over threads, while a third of the PC's cores stood idle.
+fn submit_threads() -> usize {
+    static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *THREADS.get_or_init(|| std::env::var("VICTORY_SUBMIT_THREADS").ok().and_then(|v| v.trim().parse::<usize>().ok()).map_or(4, |n| n.min(16)))
+}
+
+thread_local! {
+    /// Whether this thread is the one that prepares submissions.
+    static SUBMITS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The thread that prepares submissions (`crate::queue`'s line) says so at
+/// its start: its [`wide`] work goes to threads of its own.
+pub(crate) fn this_thread_submits() {
+    SUBMITS.with(|s| s.set(true));
+}
+
+/// The kept threads this thread's [`wide`] work goes to (0: the shared
+/// ones, 1: the submitting thread's), and how many there are.
+fn lane() -> (usize, usize) {
+    if submit_threads() > 0 && SUBMITS.with(std::cell::Cell::get) {
+        (1, submit_threads())
+    } else {
+        (0, wide_threads())
+    }
+}
+
+fn workers(lane: usize) -> &'static Workers {
+    static WORKERS: [std::sync::OnceLock<Workers>; 2] = [const { std::sync::OnceLock::new() }; 2];
+    static STARTED: [std::sync::Once; 2] = [const { std::sync::Once::new() }; 2];
+    let workers = WORKERS[lane].get_or_init(|| Workers {
         jobs: Mutex::new(std::collections::VecDeque::new()),
         more: std::sync::Condvar::new(),
         there: std::sync::atomic::AtomicUsize::new(0),
     });
-    STARTED.call_once(|| {
-        for i in 0..wide_threads() {
-            let _ = std::thread::Builder::new().name(format!("victory-wide-{i}")).spawn(move || {
-                crate::cores::keep_helper_on_fast_cores("victory-wide");
-                let workers = WORKERS.get().expect("made above");
+    STARTED[lane].call_once(|| {
+        let (name, threads) = if lane == 1 { ("victory-refresh", submit_threads()) } else { ("victory-wide", wide_threads()) };
+        for i in 0..threads {
+            let _ = std::thread::Builder::new().name(format!("{name}-{i}")).spawn(move || {
+                crate::cores::keep_helper_on_fast_cores(name);
+                let workers = WORKERS[lane].get().expect("made above");
                 loop {
                     let job = {
                         // A little while awake first: the next work comes
@@ -1562,7 +1594,7 @@ fn wide(jobs: Vec<Job>) {
         }
         return;
     }
-    let workers = workers();
+    let workers = workers(lane().0);
     let _wide = crate::timeline::span("work spread over threads");
     let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
     {
@@ -1610,7 +1642,7 @@ pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
 pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) {
     let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let work = Arc::new(work);
-    let threads = (wide_threads() + 1).min(n);
+    let threads = (lane().1 + 1).min(n);
     let jobs = (0..threads)
         .map(|_| {
             let (next, work) = (next.clone(), work.clone());

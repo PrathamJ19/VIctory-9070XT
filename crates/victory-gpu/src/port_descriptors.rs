@@ -469,8 +469,8 @@ pub(crate) fn missed(index: u32, handle: u64, view: bool, tabled: bool) {
     }
 }
 
-// The catcher (`VICTORY_PORT_DESCRIPTORS_CATCH`, on with port #2; `0` turns
-// it off). A missed record's block writer ([`faulted`]) is the block's first
+// The catcher (`VICTORY_PORT_DESCRIPTORS_CATCH=1`, with port #2; off by
+// default). A missed record's block writer ([`faulted`]) is the block's first
 // write after it was guarded: the frame allocator's bookkeeping, a vertex
 // loop, the runtime's `memcpy` (run d454811's writers, `BOOKKEEPING`), never
 // the record's. So a block where a record was missed is caught: while it is,
@@ -537,9 +537,11 @@ static CAUGHT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// Since the start: the missed records by the instruction that stored into them.
 static OWN_WRITERS: std::sync::Mutex<std::collections::BTreeMap<String, u64>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 
+/// Off unless `VICTORY_PORT_DESCRIPTORS_CATCH=1`: run c5a9b0d's catcher saw
+/// no missed record's store in 308 blocks, for 26,933 faults.
 fn catch_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| on() && std::env::var_os("VICTORY_PORT_DESCRIPTORS_CATCH").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| on() && std::env::var_os("VICTORY_PORT_DESCRIPTORS_CATCH").is_some_and(|v| v == "1"))
 }
 
 /// The heap's record that holds the byte at `at`, from its start `start`.

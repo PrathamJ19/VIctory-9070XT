@@ -241,6 +241,11 @@ fork's `UP_QUEUE`, `SUBMIT_FRAMES=2`, `SUBMIT_DEPTH=128` and `PLACED_ORDER`.
   instead of 3 ms, so it costs a look at its bytes at refreshes, not a fault
   and two protection changes every frame (708 faults and 1,755 blocks made
   read-only a frame in run f048390).
+- **The submitting thread's own workers** (`VICTORY_SUBMIT_THREADS=<n>`, 4
+  by default; 0 shares the others): its refreshes went into the one queue
+  of kept threads behind the list threads' texture refreshes and other
+  spread work (some 20 ms a frame of it waiting, run c5a9b0d) while a third
+  of the 5950X's cores stood idle; they now go to threads of its own.
 - **Windows of a stretch** (`VICTORY_WINDOW_RUNS=1`, with renderer port 1;
   off by default since run afca6c3: such stretches lie in the page pool the
   title remaps as it streams, and a window in place keeps showing the old
@@ -297,8 +302,8 @@ fork's `UP_QUEUE`, `SUBMIT_FRAMES=2`, `SUBMIT_DEPTH=128` and `PLACED_ORDER`.
   warning per missed record is said for the run's first 20 and then at
   powers of two (it began again at every frame line: 43,000 in 30
   minutes), and the frame line names the ten busiest writers.
-- **Port 2's catcher** (`VICTORY_PORT_DESCRIPTORS_CATCH`, on with port 2;
-  `0` turns it off): since a block's first write never names a missed
+- **Port 2's catcher** (`VICTORY_PORT_DESCRIPTORS_CATCH=1`, with port 2;
+  off by default since run c5a9b0d, where it saw nothing in 308 blocks): since a block's first write never names a missed
   record's writer, the block of a missed record is caught for two frames,
   one block every eight frames, two at a time: each store of the title's
   into it faults, is done beside the guard (`titlewrite::store_caught`; the
