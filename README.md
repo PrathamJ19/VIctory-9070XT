@@ -251,6 +251,20 @@ fork's `UP_QUEUE`, `SUBMIT_FRAMES=2`, `SUBMIT_DEPTH=128` and `PLACED_ORDER`.
   object), not view records: they are the block's first write after it was
   guarded. Not hooked; the log says so beside them, and writers outside the
   title are named `<module>+<offset>`.
+- **Copies made aside** (`VICTORY_MAKE_ASIDE=1`, `shadow.rs`): timelines of a
+  session showed the list threads waiting 20-40 ms at a time for the copy
+  map's lock while one thread made a copy or opened title memory in place
+  under it. Copies and windows are now made with the map let go, one maker
+  at a time; a window made while the title's mappings changed is made again
+  under the lock.
+- **Texture looks** (`VICTORY_TEXTURE_LOOK_MS=500`, set by the launchers): a
+  texture slot whose memory was not there was looked at again only every
+  16-256 frames (13-18 s at 15 fps); 165,452 textures waited a mean of 11.8 s.
+- **Crashes while driving** (2026-11-27 17:31, 17:39): the title's block
+  allocator found a freed block's list node overwritten (title+0x4dac783).
+  Gone with `SUBMIT_FRAMES=2`, `FILL_FORWARD`, `PLACED_ORDER`, `COPY_AHEAD`,
+  `UP_QUEUE` and `TEXBACK_FREE` off in the launchers (a 5-minute drive
+  without a crash).
 
 Launchers: `Run VIctory 9070XT (No RT).bat` (the one to play), `(No RT,
 strict order)` (ordering alone, to compare the picture), `(No RT, 1080p)`,
