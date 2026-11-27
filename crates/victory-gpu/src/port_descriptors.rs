@@ -330,8 +330,13 @@ pub(crate) fn to_check(frame: u64) -> Vec<usize> {
         out.push(page);
     }
     CHECKED[0].fetch_add(out.len() as u64, Relaxed);
+    BACKLOG.store(f.pages.len() as u64, Relaxed);
     out
 }
+
+/// The written pages the fallback had not looked at after its last look
+/// ([`to_check`]): 0 when its budget covers what the title writes.
+static BACKLOG: AtomicU64 = AtomicU64::new(0);
 
 /// The fallback found slot `index` (at `handle`) with a new record: a view
 /// record that no mark told of is counted and said.
@@ -377,7 +382,7 @@ pub(crate) fn missed(index: u32, handle: u64, view: bool, tabled: bool) {
 /// as its block's writer ([`faulted`]), but they write no view record: the
 /// record [`missed`] found was written later in the same block by code
 /// that did not fault.
-const BOOKKEEPING: [(usize, &str); 3] = [
+const BOOKKEEPING: [(usize, &str); 4] = [
     // +0x188430: a 24-byte node from the frame allocator (+0x4d9f400),
     // pushed on a list: `mov [rbx], rdx`.
     (0x18_849c, "a list node of the frame allocator's"),
@@ -387,6 +392,8 @@ const BOOKKEEPING: [(usize, &str); 3] = [
     // A 0x40-byte object from an allocator's `Allocate(0x40, 0x10)`, filled
     // a dword at a time: `mov [rbx], eax`.
     (0x49_478d, "a 0x40-byte object of an allocator's"),
+    // +0x2474a90: as +0x188430, for another allocator (+0x4e32440).
+    (0x247_4afc, "a list node of another frame allocator's"),
 ];
 
 /// Who wrote the block of a record [`missed`] found, as said in the log: an
@@ -620,7 +627,7 @@ pub(crate) fn line(frames: f64) {
     };
     tracing::info!(
         "renderer port 2 (VICTORY_PORT_DESCRIPTORS=1) per frame: {:.0} slots told (of them {:.0} marked by our calls, the rest by the title's {} patched stores) in {:.1} takings, {:.3} ms taking; \
-         of the title's memcpy/memmove calls into the heap {:.0}, {:.0} records they marked; its own memcpy's table copies {:.0}, {:.0} slots they marked; fallback: {:.1} pages looked at whole, {:.2} view records no store told of ({:.2} of them of draws' tables), {:.0} other records changed, {:.1} told and not taken yet, {:.2} ms; \
+         of the title's memcpy/memmove calls into the heap {:.0}, {:.0} records they marked; its own memcpy's table copies {:.0}, {:.0} slots they marked; fallback: {:.1} pages looked at whole, {:.2} view records no store told of ({:.2} of them of draws' tables), {:.0} other records changed, {:.1} told and not taken yet, {:.2} ms, {} written pages left for later looks; \
          since the start: {} slots told ({} by our calls), {} pages looked at, {} view records missed; their writers: {}",
         taken as f64 / frames,
         ours as f64 / frames,
@@ -637,6 +644,7 @@ pub(crate) fn line(frames: f64) {
         other as f64 / frames,
         pending as f64 / frames,
         check_ns as f64 / 1e6 / frames,
+        BACKLOG.load(Relaxed),
         ALL[0].load(Relaxed),
         ALL[1].load(Relaxed),
         ALL[2].load(Relaxed),
