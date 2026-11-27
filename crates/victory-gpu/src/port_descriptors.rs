@@ -422,8 +422,10 @@ pub(crate) fn missed(index: u32, handle: u64, view: bool, tabled: bool) {
         CHECKED[3].fetch_add(1, Relaxed);
         return;
     }
-    let n = CHECKED[1].fetch_add(1, Relaxed);
-    MISSED_ALL.fetch_add(1, Relaxed);
+    CHECKED[1].fetch_add(1, Relaxed);
+    // Said by the run's count, not the line's (which starts again at every
+    // frame line: 43,000 such warnings in a 30-minute run).
+    let n = MISSED_ALL.fetch_add(1, Relaxed);
     let rip = a.writers.get(((handle - a.start) >> 16) as usize).map_or(0, |w| w.load(Relaxed));
     let (base, size) = (IMAGE[0].load(Relaxed), IMAGE[1].load(Relaxed));
     let writer = writer_name(rip, base, size);
@@ -448,7 +450,7 @@ pub(crate) fn missed(index: u32, handle: u64, view: bool, tabled: bool) {
 /// as its block's writer ([`faulted`]), but they write no view record: the
 /// record [`missed`] found was written later in the same block by code
 /// that did not fault.
-const BOOKKEEPING: [(usize, &str); 4] = [
+const BOOKKEEPING: [(usize, &str); 5] = [
     // +0x188430: a 24-byte node from the frame allocator (+0x4d9f400),
     // pushed on a list: `mov [rbx], rdx`.
     (0x18_849c, "a list node of the frame allocator's"),
@@ -460,6 +462,12 @@ const BOOKKEEPING: [(usize, &str); 4] = [
     (0x49_478d, "a 0x40-byte object of an allocator's"),
     // +0x2474a90: as +0x188430, for another allocator (+0x4e32440).
     (0x247_4afc, "a list node of another frame allocator's"),
+    // +0x2a6a8ff..+0x2a6a969: a loop that puts 24-byte vertices, two floats
+    // from a table, 1.0, 0x1a or 0xff and a zero qword, behind a write
+    // pointer it moves on by 24: `vmovlps qword ptr [rcx], xmm6`. Its
+    // blocks' missed records lie 255 slots apart (8,160 bytes): the frame
+    // allocator's 8 KiB pieces less their 32-byte footer (+0x4e9b4e2).
+    (0x2a6_a94f, "24-byte vertices put into a frame allocation"),
 ];
 
 /// Who wrote the block of a record [`missed`] found, as said in the log: an
@@ -689,7 +697,7 @@ pub(crate) fn line(frames: f64) {
         let by = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
         let mut v: Vec<(&String, &u64)> = by.iter().collect();
         v.sort_by(|a, b| b.1.cmp(a.1));
-        v.iter().take(6).map(|(w, n)| format!("{w} {n}")).collect::<Vec<_>>().join(", ")
+        v.iter().take(10).map(|(w, n)| format!("{w} {n}")).collect::<Vec<_>>().join(", ")
     };
     tracing::info!(
         "renderer port 2 (VICTORY_PORT_DESCRIPTORS=1) per frame: {:.0} slots told (of them {:.0} marked by our calls, the rest by the title's {} patched stores) in {:.1} takings, {:.3} ms taking; \

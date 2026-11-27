@@ -6080,15 +6080,25 @@ fn run_key(address: u64, end: u64, named: (u64, u64)) -> Option<(u64, u64)> {
 }
 
 /// The part of the stretch `(first, bytes)` that lies in the window
-/// `named`, on whole 64 KiB pages, if it is not the window itself and is no
+/// `named`, on whole 64 KiB pages, if it is not the window itself, is no
 /// longer than a cell (what lets go of windows over a change of mappings
-/// looks a cell back).
+/// looks a cell back) and no shorter than [`RUN_LEAST`].
 fn run_cut((first, bytes): (u64, u64), named: (u64, u64)) -> Option<(u64, u64)> {
     const K64: u64 = 64 << 10;
     let start = first.max(named.0) & !(K64 - 1);
     let stop = (first + bytes).min(named.0 + named.1).next_multiple_of(K64).min(named.0 + named.1);
-    (stop > start && stop - start <= WINDOW && (start, stop - start) != named).then_some((start, stop - start))
+    let len = stop.saturating_sub(start);
+    (len >= RUN_LEAST && len <= WINDOW && (start, len) != named).then_some((start, len))
 }
+
+/// The shortest stretch a window of its own is made of ([`runs`]). The
+/// title shows its page pool 64 KiB at a time (116,491 of its 116,497
+/// views one page, run d454811), and remaps it as it streams: with every
+/// stretch taken, 7,641 windows (1,505 MB, some 200 KB each) were placed in
+/// 6,173 heaps of their own, 5,558 of which were let go again when other
+/// pages came, and the frame was slower (92.5 ms against 72.9). Shorter
+/// stretches keep the cell's copy, as before.
+const RUN_LEAST: u64 = 1 << 20;
 
 /// Since the start: windows of a stretch ([`runs`]) placed in the title's
 /// memory and their bytes, and copied and their bytes.
@@ -6105,14 +6115,17 @@ mod run_tests {
 
     /// A stretch is cut to the ask's window on whole 64 KiB pages; one over
     /// all of the window is the window (made as before), and a cut longer
-    /// than a cell is not taken.
+    /// than a cell or shorter than a mebibyte is not taken.
     #[test]
     fn a_stretch_is_cut_to_its_window_on_whole_pages() {
         let cell = 0xb_0f80_0000_u64;
         let named = (cell, WINDOW);
         assert_eq!(run_cut((cell - 0x10_0000, 0x30_0000), named), Some((cell, 0x20_0000)));
-        assert_eq!(run_cut((cell + 0x1_0000, 0x2_0000), named), Some((cell + 0x1_0000, 0x2_0000)));
-        assert_eq!(run_cut((cell + 0x3f_0000, 0x10_0000), named), Some((cell + 0x3f_0000, 0x1_0000)));
+        assert_eq!(run_cut((cell + 0x1_0000, 0x10_0000), named), Some((cell + 0x1_0000, 0x10_0000)));
+        assert_eq!(run_cut((cell + 0x2f_0000, 0x20_0000), named), Some((cell + 0x2f_0000, 0x11_0000)));
+        // Shorter than a mebibyte: the cell's copy, as before.
+        assert_eq!(run_cut((cell + 0x1_0000, 0x2_0000), named), None);
+        assert_eq!(run_cut((cell + 0x3f_0000, 0x10_0000), named), None);
         assert_eq!(run_cut((cell - 0x1_0000, WINDOW + 0x2_0000), named), None);
         assert_eq!(run_cut((cell + 0x1_0000, 2 * WINDOW - 0x2_0000), (cell, 2 * WINDOW)), None);
         assert_eq!(run_cut((cell + WINDOW, 0x1_0000), named), None);

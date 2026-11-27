@@ -247,7 +247,10 @@ fork's `UP_QUEUE`, `SUBMIT_FRAMES=2`, `SUBMIT_DEPTH=128` and `PLACED_ORDER`.
   shown from elsewhere) and were copied whole. An ask with a length that
   lies in one stretch of such a cell now gets a window of that stretch, cut
   to the cell and placed in the title's memory like a cell that is one
-  stretch. Asks without a length, asks over more than one stretch, and
+  stretch, if the cut is 1 MiB or more. (With every stretch taken, run
+  d454811 placed 7,641 windows of some 200 KB in 6,173 heaps of their own,
+  let 5,558 go again as the title remapped its page pool, which it shows
+  64 KiB at a time, and was slower: 92.5 ms a frame against 72.9.) Asks without a length, asks over more than one stretch, and
   windows made already stay as they were. Port 1's line counts the
   refusals by layout and the windows of a stretch placed or copied. With
   port 1 on, the in-place census (which copies could be in place, and how;
@@ -282,7 +285,13 @@ fork's `UP_QUEUE`, `SUBMIT_FRAMES=2`, `SUBMIT_DEPTH=128` and `PLACED_ORDER`.
   the frame allocator's bookkeeping (list nodes, block footers, a 0x40-byte
   object), not view records: they are the block's first write after it was
   guarded. Not hooked; the log says so beside them, and writers outside the
-  title are named `<module>+<offset>`.
+  title are named `<module>+<offset>`. So is +0x2a6a94f, a loop that puts
+  24-byte vertices (two floats, 1.0, 0x1a or 0xff, a zero qword) into a
+  frame allocation; its blocks' missed records lie 255 slots (8,160 bytes)
+  apart, the allocator's 8 KiB pieces less their 32-byte footer. The
+  warning per missed record is said for the run's first 20 and then at
+  powers of two (it began again at every frame line: 43,000 in 30
+  minutes), and the frame line names the ten busiest writers.
 - **Copies made aside** (`VICTORY_MAKE_ASIDE=1`, `shadow.rs`): timelines of a
   session showed the list threads waiting 20-40 ms at a time for the copy
   map's lock while one thread made a copy or opened title memory in place
