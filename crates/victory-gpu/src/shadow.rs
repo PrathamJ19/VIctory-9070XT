@@ -5366,6 +5366,10 @@ fn copy_in(mut map: std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, usize), 
         // memory. Not the big ones `cards` puts in the card's memory: those
         // are read too often to stay in the PC's.
         let big = cards() && (size >= card_limits().0 || card_all());
+        if make_aside() {
+            drop(map);
+            return placed_or_made_aside(key, len, size, big, ahead);
+        }
         // Renderer port 1 (`crate::port`, `VICTORY_PORT_CONSTANTS=1`): the
         // title's 32-bit graphics heap in place, big or not.
         if let Some(placed) = crate::port::place_for(key.0, len, false) {
@@ -5482,6 +5486,78 @@ thread_local!(static AHEAD_HERE: std::cell::Cell<bool> = const { std::cell::Cell
 #[cfg(feature = "diagnostics")]
 static MADE_AHEAD: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// One maker of copies and windows at a time when they are made without
+/// their map's lock ([`made_aside`], [`placed_or_made_aside`],
+/// [`loose_aside`]): the card's room is counted for one at a time, as it was
+/// under the map's lock.
+static MAKING: Mutex<()> = Mutex::new(());
+
+/// Whether title buffers' copies and windows of title memory, and their
+/// places in the title's memory, are made without the lock of their map
+/// held (`VICTORY_MAKE_ASIDE=1`; off by default).
+///
+/// Measured (session 2026-11-27 17:46, RX 9070 XT, No RT, 1440p, timelines
+/// at 75, 95 and 115 s): the threads that translate lists waited inside
+/// their calls 0.2 to 1.2 s per capture, nearly all at [`lookup`] and
+/// [`loose`] for the map's lock, while one of them made a copy or opened
+/// title memory in place under it (a driver's resource made and made
+/// resident, a view of a section mapped): ten waits of 20-40 ms each. With
+/// this, an ask for a copy that is there takes the map to read only and goes
+/// on; the asks that make one take turns ([`MAKING`]).
+pub(crate) fn make_aside() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_MAKE_ASIDE") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MAKE_ASIDE").is_some_and(|v| v == "1"))
+}
+
+/// Since the start: windows made aside ([`loose_aside`]), and those made
+/// again under the lock because the title's mappings changed meanwhile.
+pub(crate) static ASIDE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Changes of the title's mappings, twice each: once as one begins, once as
+/// it ends ([`freeing`]); odd while one is under way.
+static FREEING: AtomicU64 = AtomicU64::new(0);
+
+/// Runs `f`, a change of the title's mappings (`crate::inplace::title_memory_freeing`),
+/// counted in [`FREEING`] before and after, so that a window made aside
+/// meanwhile is known ([`loose_aside`]).
+pub(crate) fn freeing<R>(f: impl FnOnce() -> R) -> R {
+    FREEING.fetch_add(1, Ordering::SeqCst);
+    let out = f();
+    FREEING.fetch_add(1, Ordering::SeqCst);
+    out
+}
+
+/// [`copy_in`] with [`make_aside`]: in the title's memory where it can be
+/// placed, else a copy ([`made`]), with [`BUFFERS`] let go meanwhile. One
+/// maker at a time ([`MAKING`]); a copy another made meanwhile is the one
+/// given; for a buffer the title let go meanwhile, what was made goes to
+/// this ask alone, as the map's would have. `ahead` as in [`copy_in`].
+fn placed_or_made_aside(key: (u64, usize), len: u64, size: u64, big: bool, ahead: bool) -> Option<Arc<Shadow>> {
+    let _turn = MAKING.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(Entry { shadow: Some(shadow), .. }) = buffers_read().get(&key) {
+        return Some(shadow.clone());
+    }
+    let placed = crate::port::place_for(key.0, len, false).or_else(|| if big { None } else { crate::inplace::place_for(key.0, len, false) });
+    let shadow = match placed {
+        Some(placed) => Arc::new(Shadow::placed(placed, key.0, len, false)),
+        None => {
+            if ahead && (crate::port::wanted(key.0, len) || !big && crate::inplace::level() >= 2) {
+                return None;
+            }
+            made(key, len, size)?
+        }
+    };
+    let mut map = buffers();
+    match map.get_mut(&key) {
+        Some(entry) => Some(entry.shadow.get_or_insert(shadow).clone()),
+        None => Some(shadow),
+    }
+}
+
 /// [`made`] without [`BUFFERS`] held ([`copy_unlocked`]): the asks for
 /// copies made already go on meanwhile. Those that make one take turns, as
 /// they did for the map, so that the card's room is counted for one copy at
@@ -5489,7 +5565,6 @@ static MADE_AHEAD: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// buffer the title let go meanwhile, the copy made goes to this ask alone,
 /// as the map's would have.
 fn made_aside(key: (u64, usize), len: u64, size: u64) -> Option<Arc<Shadow>> {
-    static MAKING: Mutex<()> = Mutex::new(());
     let _turn = MAKING.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(Entry { shadow: Some(shadow), .. }) = buffers_read().get(&key) {
         return Some(shadow.clone());
@@ -5506,6 +5581,67 @@ fn made_aside(key: (u64, usize), len: u64, size: u64) -> Option<Arc<Shadow>> {
 mod aside_tests {
     use super::{find, made_aside, register, unregister};
     use std::sync::Arc;
+
+    /// [`super::placed_or_made_aside`]: eight asks at once for a buffer with
+    /// no copy get one copy, which the map holds after.
+    #[test]
+    fn a_copy_placed_or_made_aside_is_one_for_all() {
+        use windows_sys::Win32::System::Memory as mem;
+        if crate::host::host().is_none() {
+            return;
+        }
+        const LEN: usize = 1 << 20;
+        // SAFETY: a plain allocation of our own, never freed.
+        let start = unsafe { mem::VirtualAlloc(std::ptr::null(), LEN, mem::MEM_RESERVE | mem::MEM_COMMIT, mem::PAGE_READWRITE) } as u64;
+        assert_ne!(start, 0);
+        register(0x5353, start, LEN as u64);
+        let (key, size) = ((start, 0x5353), (LEN as u64).next_multiple_of(1 << 16));
+        let made: Vec<_> = std::thread::scope(|s| {
+            let asks: Vec<_> = (0..8).map(|_| s.spawn(move || super::placed_or_made_aside(key, LEN as u64, size, false, false))).collect();
+            asks.into_iter().map(|a| a.join().unwrap().expect("a copy")).collect()
+        });
+        assert!(made.iter().all(|m| Arc::ptr_eq(m, &made[0])), "one copy for all");
+        assert!(Arc::ptr_eq(&find(start + 64, 64).expect("the map's"), &made[0]), "the map holds it");
+        unregister(0x5353, start);
+    }
+
+    /// [`super::loose_aside`]: eight asks at once for title memory outside
+    /// buffers get one window; one made while the title's mappings change
+    /// ([`super::freeing`] under way) is made again under the map's lock.
+    #[test]
+    fn a_window_made_aside_is_one_for_all_and_made_again_over_a_change_of_mappings() {
+        use super::{ASIDE, FREEING, LOOSE, WINDOW, loose_aside, window_of};
+        use std::sync::atomic::Ordering;
+        use windows_sys::Win32::System::Memory as mem;
+        if crate::host::host().is_none() {
+            return;
+        }
+        let len = 3 * WINDOW as usize;
+        // SAFETY: a plain allocation of our own, never freed.
+        let base = unsafe { mem::VirtualAlloc(std::ptr::null(), len, mem::MEM_RESERVE | mem::MEM_COMMIT, mem::PAGE_READWRITE) } as u64;
+        assert_ne!(base, 0);
+        let ask = |address: u64| {
+            let end = address + 256;
+            let (cell, _) = window_of(address, end, WINDOW);
+            let named = window_of(address, end, WINDOW);
+            loose_aside(address, end, cell, named, false, false, &|_| {})
+        };
+        let at = base.next_multiple_of(WINDOW) + 4096;
+        let made: Vec<_> = std::thread::scope(|s| {
+            let asks: Vec<_> = (0..8).map(|_| s.spawn(move || ask(at).expect("a window"))).collect();
+            asks.into_iter().map(|a| a.join().unwrap()).collect()
+        });
+        assert!(made.iter().all(|m| Arc::ptr_eq(m, &made[0])), "one window for all");
+        // A change of mappings under way: made again under the lock.
+        let again = ASIDE[1].load(Ordering::Relaxed);
+        FREEING.fetch_add(1, Ordering::SeqCst);
+        let other = ask(at + WINDOW);
+        FREEING.fetch_add(1, Ordering::SeqCst);
+        let other = other.expect("a window made under the lock");
+        assert!(ASIDE[1].load(Ordering::Relaxed) > again, "made again under the lock");
+        let map = LOOSE.read().unwrap();
+        assert!(map.values().any(|w| Arc::ptr_eq(w, &other)), "the map holds it");
+    }
 
     /// Eight threads that ask at once for the copy of a buffer that has
     /// none get one copy, and the map holds it after.
@@ -5866,8 +6002,25 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
             return Some(shadow.clone());
         }
     }
+    if make_aside() {
+        return loose_aside(address, end, cell, named, unsized_ask, any, &note);
+    }
     let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
-    let (start, len) = if unsized_ask && tails() {
+    let (start, len) = loose_key(&map, address, end, cell, named, unsized_ask, any);
+    if let Some(shadow) = map.get(&(start, len)) {
+        note(shadow);
+        return Some(shadow.clone());
+    }
+    let shadow = loose_window(start, len)?;
+    note(&shadow);
+    map.insert((start, len), shadow.clone());
+    Some(shadow)
+}
+
+/// The window [`loose`] gives for `[address, end)`: one of `map` that holds
+/// it, or the one to make (`cell` and `named` as `loose` works them out).
+fn loose_key(map: &BTreeMap<(u64, u64), Arc<Shadow>>, address: u64, end: u64, cell: u64, named: (u64, u64), unsized_ask: bool, any: bool) -> (u64, u64) {
+    if unsized_ask && tails() {
         let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
         longest_tail(there, address, end).unwrap_or_else(|| tail_of(address, end))
     } else if any && fine() && !unsized_ask {
@@ -5878,17 +6031,18 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         holder(there, address, end).unwrap_or(named)
     } else {
         named
-    };
-    if let Some(shadow) = map.get(&(start, len)) {
-        note(shadow);
-        return Some(shadow.clone());
     }
+}
+
+/// A window of title memory `[start, start + len)` for [`loose`], made: in
+/// place if the memory can be opened, else a buffer of ours (the card's
+/// memory mapped, or the PC's with a side on the card). Not in [`LOOSE`]
+/// yet: the caller puts it there.
+fn loose_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
     // In place, if asked for and the window's memory can be opened: the
     // window is the title's own memory, with nothing to copy.
     if let Some(placed) = crate::port::place_for(start, len, true).or_else(|| crate::inplace::place_for(start, len, true)) {
         let shadow = Arc::new(Shadow::placed(placed, start, len, true));
-        note(&shadow);
-        map.insert((start, len), shadow.clone());
         return Some(shadow);
     }
     // One buffer in the card's memory, filled by the CPU through the bus.
@@ -5900,8 +6054,6 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         shadow.window = true;
         shadow.mapped = true;
         let shadow = Arc::new(shadow);
-        note(&shadow);
-        map.insert((start, len), shadow.clone());
         return Some(shadow);
     }
     let (buffer, data) = host()?.shared_buffer(len)?;
@@ -5937,8 +6089,48 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     if shadow.card.is_some() {
         CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
     }
+    Some(shadow)
+}
+
+/// [`loose`] with [`make_aside`]: the window is made without [`LOOSE`]
+/// held, so the asks for the windows there are go on meanwhile; those that
+/// make one take turns ([`MAKING`]). If the title's mappings changed while
+/// it was made ([`freeing`]: what it opened may show the pages that were
+/// there before), it is let go and made again under the map's lock, as
+/// without the switch: a change of mappings then waits for it and lets go
+/// of what is over the memory that changed (`in_place_let_go`).
+#[allow(clippy::too_many_arguments)]
+fn loose_aside(address: u64, end: u64, cell: u64, named: (u64, u64), unsized_ask: bool, any: bool, note: &dyn Fn(&Shadow)) -> Option<Arc<Shadow>> {
+    let _turn = MAKING.lock().unwrap_or_else(|e| e.into_inner());
+    let epoch = FREEING.load(Ordering::SeqCst);
+    let (start, len) = {
+        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        let key = loose_key(&map, address, end, cell, named, unsized_ask, any);
+        if let Some(shadow) = map.get(&key) {
+            note(shadow);
+            return Some(shadow.clone());
+        }
+        key
+    };
+    // (An odd count: a change of mappings is under way.)
+    let made = if epoch % 2 == 0 { loose_window(start, len) } else { None };
+    let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    let shadow = match made {
+        Some(shadow) if FREEING.load(Ordering::SeqCst) == epoch => map.entry((start, len)).or_insert(shadow).clone(),
+        _ => {
+            ASIDE[1].fetch_add(1, Ordering::Relaxed);
+            let key = loose_key(&map, address, end, cell, named, unsized_ask, any);
+            if let Some(shadow) = map.get(&key) {
+                note(shadow);
+                return Some(shadow.clone());
+            }
+            let shadow = loose_window(key.0, key.1)?;
+            map.insert(key, shadow.clone());
+            shadow
+        }
+    };
+    ASIDE[0].fetch_add(1, Ordering::Relaxed);
     note(&shadow);
-    map.insert((start, len), shadow.clone());
     Some(shadow)
 }
 
