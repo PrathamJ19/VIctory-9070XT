@@ -234,6 +234,10 @@ fork's `UP_QUEUE`, `SUBMIT_FRAMES=2`, `SUBMIT_DEPTH=128` and `PLACED_ORDER`.
   copies) and the safe copy of title memory now use them from 4 KiB:
   13.2 to 21.8 GB/s in 64 KiB pieces. `VICTORY_BULK_COPY=1`: `rep movsb` as
   before; `=0`: the library's copy.
+- **Threads on the memory bus** (`VICTORY_BUS_THREADS`, 3): one or two threads
+  fill DDR4-3600 (copies 21.4 GB/s on one thread, 22.1 on two, 18.3 on six;
+  compares 19.3, 22.1, 19.4). Big copies and snapshot compares are cut into at
+  most three pieces of work instead of spreading over six threads.
 
 Launchers: `Run VIctory 9070XT (No RT).bat` (the one to play), `(No RT,
 strict order)` (ordering alone, to compare the picture), `(No RT, 1080p)`,
