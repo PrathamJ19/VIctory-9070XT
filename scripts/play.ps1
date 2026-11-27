@@ -10,6 +10,7 @@
 #               (VICTORY_PIPELINE_BOOK writes them down) into the driver's shader cache, with
 #               this run's settings: all of them once (minutes), then only new ones (seconds)
 # -PrecacheOnly the same, and the title is not started
+# -WarmArgs     more arguments for the precache: -WarmArgs '--jobs','8','--again'
 # -Retries      starts again this often (default 25) when the driver's compiler crashed on a pipeline
 # Run it from a normal window, not as administrator: the driver then keeps its shader cache elsewhere.
 param(
@@ -22,7 +23,8 @@ param(
     [ValidateSet('series-x', 'series-s')][string]$Console = 'series-x',
     [ValidateSet('quality', 'balanced', 'performance')][string]$Fsr4K,
     [switch]$Precache,
-    [switch]$PrecacheOnly
+    [switch]$PrecacheOnly,
+    [string[]]$WarmArgs = @()
 )
 $settings = @{
     VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_RELAY = '2'; VICTORY_WIDE_BACK = '1'; VICTORY_CARD_REHASH_RUNS = '1'
@@ -70,7 +72,7 @@ try {
         # The same settings as the run below: they are part of what the
         # driver's cache keys a pipeline by (the translations, the roots).
         Write-Host 'Precaching shaders: pipelines not yet in the driver''s cache are compiled now.'
-        & $victory warm
+        & $victory warm @WarmArgs
         if ($PrecacheOnly) { return }
     }
     for ($try = 0; ; $try++) {

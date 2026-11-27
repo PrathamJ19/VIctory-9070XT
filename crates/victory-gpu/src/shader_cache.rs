@@ -57,8 +57,68 @@ fn refresh_in_runs() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SHADER_FRESH").is_some_and(|v| v == "1"))
 }
 
+/// The shader cache's folder ([`use_shader_cache`]).
+static DIR: OnceLock<PathBuf> = OnceLock::new();
+
+/// Per-shader clean-up passes (`translation-overrides.txt` in the shader
+/// cache's folder; one shader a line: its hash as logs name it, 16 hex
+/// digits, then the passes as `VICTORY_SHADER_OPT` takes them; `#` begins a
+/// comment). For shaders the host driver's compiler crashes on as the
+/// passes leave them: on an RX 9070 XT (driver 32.0.32029.2010) 66 of the
+/// title's 70 such compute shaders compile with no passes at all. Every
+/// pass is exact, so such a shader does the same, a little less tidily.
+/// `VICTORY_TRANSLATION_OVERRIDES=0`: the file is not read.
+fn override_for(container: &[u8]) -> Option<u32> {
+    static MAP: OnceLock<std::collections::HashMap<String, u32>> = OnceLock::new();
+    let map = MAP.get_or_init(|| {
+        if std::env::var_os("VICTORY_TRANSLATION_OVERRIDES").is_some_and(|v| v == "0") {
+            return Default::default();
+        }
+        let Some(dir) = DIR.get() else { return Default::default() };
+        let text = std::fs::read_to_string(dir.join("translation-overrides.txt")).unwrap_or_default();
+        let map: std::collections::HashMap<String, u32> = text
+            .lines()
+            .map(|l| l.split('#').next().unwrap_or("").trim())
+            .filter_map(|l| {
+                let mut words = l.split_whitespace();
+                let hash = words.next()?.to_ascii_lowercase();
+                let passes = victory_shader::emit::parse_shader_opt(Some(words.next()?));
+                (hash.len() == 16).then_some((hash, passes))
+            })
+            .collect();
+        if !map.is_empty() {
+            tracing::info!(shaders = map.len(), "shaders translated with clean-up passes of their own (translation-overrides.txt)");
+        }
+        map
+    });
+    if map.is_empty() {
+        return None;
+    }
+    map.get(&blake3::hash(container).to_hex()[..16]).copied()
+}
+
+/// [`build`] for a translation with passes of its own ([`override_for`]).
+fn build_for(passes: Option<u32>) -> [u8; 32] {
+    let Some(passes) = passes else { return build() };
+    let mut h = blake3::Hasher::new();
+    h.update(&build());
+    h.update(b"translation override: VICTORY_SHADER_OPT=");
+    h.update(&passes.to_le_bytes());
+    *h.finalize().as_bytes()
+}
+
+/// The translation of `container`, with its own passes if it has them.
+fn translate_one(container: &[u8], passes: Option<u32>) -> Result<HostShader, String> {
+    match passes {
+        Some(passes) => victory_shader::emit::with_shader_opt(passes, || victory_shader::emit::translate(container)),
+        None => victory_shader::emit::translate(container),
+    }
+    .map_err(|e| e.to_string())
+}
+
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
+    let _ = DIR.set(dir.clone());
     match Cache::open(dir) {
         Ok(cache) => {
             let _ = CACHE.set(cache);
@@ -161,9 +221,10 @@ pub(crate) fn translation() -> [u8; 32] {
 pub fn precompile(container: &[u8]) -> Result<bool, String> {
     let _ = crate::host::host();
     let misses = MISSES.load(Ordering::Relaxed);
-    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+    let passes = override_for(container);
+    let translate = |c: &[u8]| translate_one(c, passes);
     match CACHE.get() {
-        Some(cache) => cached(cache, &build(), container, translate, true)?,
+        Some(cache) => cached(cache, &build_for(passes), container, translate, true)?,
         None => translate(container)?,
     };
     // (Counts other threads' misses too: the caller only adds them up.)
@@ -173,9 +234,10 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+    let passes = override_for(container);
+    let translate = |c: &[u8]| translate_one(c, passes);
     match CACHE.get() {
-        Some(cache) => cached(cache, &build(), container, translate, refresh_in_runs()),
+        Some(cache) => cached(cache, &build_for(passes), container, translate, refresh_in_runs()),
         None => translate(container),
     }
 }

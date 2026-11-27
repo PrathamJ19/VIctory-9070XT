@@ -1298,8 +1298,9 @@ fn video_memory_percent() -> u64 {
 /// How many of a streamed placed 2D texture's largest mips to skip so no side
 /// passes `VICTORY_TEXTURE_MAX` (0: uncapped). Unset, the cap follows the
 /// share of the card's VRAM budget in use, tuned for a 16 GB RX 9070 XT
-/// (a budget of about 13 GB): none below 85 % (full detail while there is
-/// room), 2048 to 92 %, 1024 to 97 %, then 512. The fork this came from
+/// (a budget of about 13 GB): none below 90 % (full detail while there is
+/// room), 2048 to 95 %, then 1024. (From 85 % on, as first tuned, the card
+/// sat at 85-88 % in play and new textures came in at 2048 or less: soft.) The fork this came from
 /// (after `VIctory-vitesse` 7ada43b6) capped at 1024 even with VRAM free,
 /// which left textures soft. Keeps the card from filling VRAM and stalling
 /// thousands of textures.
@@ -1315,10 +1316,9 @@ fn over_cap(desc: &ResourceDesc) -> u32 {
         return 0;
     }
     let max = set.unwrap_or_else(|| match video_memory_percent() {
-        0..85 => u64::MAX,
-        85..92 => 2048,
-        92..97 => 1024,
-        _ => 512,
+        0..90 => u64::MAX,
+        90..95 => 2048,
+        _ => 1024,
     });
     if max == u64::MAX {
         return 0;

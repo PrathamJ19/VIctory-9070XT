@@ -219,8 +219,32 @@ pub fn builder_bounds() -> bool {
 /// Part of the translation: the shader cache keys on it (`victory-gpu`'s
 /// does).
 pub fn shader_opt() -> u32 {
+    if let Some(passes) = SHADER_OPT_HERE.with(std::cell::Cell::get) {
+        return passes;
+    }
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("VICTORY_SHADER_OPT").ok().as_deref()))
+}
+
+thread_local! {
+    /// [`shader_opt`] for the translation running on this thread
+    /// ([`with_shader_opt`]); `None`: the switch's.
+    static SHADER_OPT_HERE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with [`shader_opt`] answering `passes` on this thread: one
+/// shader translated with other clean-up passes than the rest (a host
+/// driver whose compiler fails on what a pass made of it). The caller keys
+/// what it keeps of the translation on `passes` too.
+pub fn with_shader_opt<R>(passes: u32, f: impl FnOnce() -> R) -> R {
+    struct Back(Option<u32>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            SHADER_OPT_HERE.with(|c| c.set(self.0));
+        }
+    }
+    let _back = Back(SHADER_OPT_HERE.with(|c| c.replace(Some(passes))));
+    f()
 }
 
 /// On a host whose shaders run on the console's own kind of hardware (AMD
@@ -305,7 +329,7 @@ pub fn translation_fingerprint() -> Vec<u8> {
 
 /// `VICTORY_SHADER_OPT`'s value; every pass when it is unset or
 /// unreadable. Pure, for testing.
-fn parse_shader_opt(value: Option<&str>) -> u32 {
+pub fn parse_shader_opt(value: Option<&str>) -> u32 {
     let parsed = value
         .map(str::trim)
         .and_then(|v| match v.strip_prefix("0x") {

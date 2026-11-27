@@ -165,20 +165,28 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
 /// (By those times everything idle for 2.5 s went from 75 % of the budget
 /// on: 61,000 of them in the first 300 s of session play-1125-0203, at 78 to
 /// 80 %, of which 13,000 were made and uploaded again.)
+///
+/// Tuned for a 16 GB RX 9070 XT (a budget of about 13.2 GB, 2026-11-27):
+/// nothing goes under 90 % of the budget; from there only what was idle for
+/// 20 s, just enough to come down to 88 %; from 95 % what was idle for 5 s,
+/// down to 90 %. The rule this replaced (from 85 %, everything idle for 5 s
+/// down to 80 %: some 660 MB at a time on this card) let go 505,734 host
+/// copies (54 GB) in a 37-minute session and made 169,939 of them (19 GB)
+/// again: textures behind the camera went and came back as it turned.
 pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
     const KEPT_MS: u64 = 600_000;
-    const IDLE_MS: u64 = 5_000;
-    const SHORT_MS: u64 = 3_000;
+    const IDLE_MS: u64 = 20_000;
+    const SHORT_MS: u64 = 5_000;
     if budget == 0 {
-        return (IDLE_MS, u64::MAX);
+        return (SHORT_MS, u64::MAX);
     }
     let share = |percent: u64| budget / 100 * percent;
-    if used < share(85) {
+    if used < share(90) {
         (KEPT_MS, u64::MAX)
-    } else if used < share(93) {
-        (IDLE_MS, used - share(80))
+    } else if used < share(95) {
+        (IDLE_MS, used - share(88))
     } else {
-        (SHORT_MS, used - share(84))
+        (SHORT_MS, used - share(90))
     }
 }
 
@@ -11454,11 +11462,11 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     fn textures_are_kept_while_the_card_has_room() {
         use super::vram_keep;
         let gib = 1 << 30;
-        assert_eq!(vram_keep(100 * gib, 84 * gib).0, 600_000);
+        assert_eq!(vram_keep(100 * gib, 89 * gib).0, 600_000);
         // Past it: the longest idle ones, enough to come down.
-        assert_eq!(vram_keep(100 * gib, 88 * gib), (5_000, 8 * gib));
-        assert_eq!(vram_keep(100 * gib, 95 * gib), (3_000, 11 * gib));
-        assert_eq!(vram_keep(100 * gib, 120 * gib), (3_000, 36 * gib));
+        assert_eq!(vram_keep(100 * gib, 92 * gib), (20_000, 4 * gib));
+        assert_eq!(vram_keep(100 * gib, 96 * gib), (5_000, 6 * gib));
+        assert_eq!(vram_keep(100 * gib, 120 * gib), (5_000, 30 * gib));
         assert_eq!(vram_keep(0, 7).0, 5_000);
     }
 

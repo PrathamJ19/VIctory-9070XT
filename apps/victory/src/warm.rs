@@ -34,8 +34,28 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let began = Instant::now();
     victory_hle::known_pipelines::use_translations(dir.with_file_name("shaders"));
     let fingerprint = known::fingerprint();
-    let done_file = dir.join("warm-done.txt");
-    let bad_file = dir.join("warm-bad.txt");
+    // `VICTORY_WARM_ONLY=<file>`: only the pipelines whose keys the file
+    // lists (one a line, the key first), made again whether they were made
+    // or ended a process before; what comes of them goes to `<file>.done`,
+    // `<file>.bad` and `<file>.slow`, not to the cache folder's lists. For
+    // trying translations on the pipelines the driver's compiler crashes on.
+    let only: Option<(PathBuf, HashSet<String>)> = std::env::var_os("VICTORY_WARM_ONLY").map(|f| {
+        let path = PathBuf::from(f);
+        let keys: HashSet<String> = std::fs::read_to_string(&path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| l.split_whitespace().next())
+            .map(str::to_owned)
+            .collect();
+        println!("only the {} pipelines listed in {}", keys.len(), path.display());
+        (path, keys)
+    });
+    let beside = |what: &str, default: &str| match &only {
+        Some((path, _)) => PathBuf::from(format!("{}.{what}", path.display())),
+        None => dir.join(default),
+    };
+    let done_file = beside("done", "warm-done.txt");
+    let bad_file = beside("bad", "warm-bad.txt");
     let keys = known::keys(&dir);
     let listed = std::fs::read_to_string(&done_file).unwrap_or_default();
     let mut done: HashSet<&str> = HashSet::new();
@@ -54,7 +74,10 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let mut all: Vec<usize> = (0..keys.len())
         .filter(|&n| {
             let key = keys[n].as_str();
-            (again || !done.contains(key)) && !bad.contains(key) && (!used || early.contains(key))
+            match &only {
+                Some((_, wanted)) => wanted.contains(key),
+                None => (again || !done.contains(key)) && !bad.contains(key) && (!used || early.contains(key)),
+            }
         })
         .collect();
     all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
@@ -71,7 +94,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
     let done_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&done_file)?);
     // (Read back by the runs: these are made beside the others, not before.)
-    let slow_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(dir.join("slow-pipelines.txt"))?);
+    let slow_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(beside("slow", "slow-pipelines.txt"))?);
     let bad_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&bad_file)?);
     run_batches(
         &all,
