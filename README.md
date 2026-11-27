@@ -249,6 +249,12 @@ fork's `UP_QUEUE`, `SUBMIT_FRAMES=2`, `SUBMIT_DEPTH=128` and `PLACED_ORDER`.
   the flat stand-in meanwhile: the "play dough" look), 116,965 let go and
   23,864 made again. Each is now kept only until a minute passes with no
   target, or no copy, made.
+- **One line for texture room** (`VICTORY_TEXTURE_ROOM_PERCENT`, now 96 %
+  of the budget the system gives the process, was 90): new textures are
+  made below it, and idle ones are let go only above it (20 s idle up to 2 %
+  over, 5 s beyond). At 90 % with the letting go starting at 88 %, run
+  0fdf401 (budget 12.6 GB) refused textures 1,130 times and let 116,965 go
+  with 1.3 GB of the budget never used.
 - **The submitting thread's own workers** (`VICTORY_SUBMIT_THREADS=<n>`, 4
   by default; 0 shares the others): its refreshes went into the one queue
   of kept threads behind the list threads' texture refreshes and other

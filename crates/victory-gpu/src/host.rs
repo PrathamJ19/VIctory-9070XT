@@ -167,13 +167,21 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
 /// 80 %, of which 13,000 were made and uploaded again.)
 ///
 /// Tuned for a 16 GB RX 9070 XT (a budget of about 13.2 GB, 2026-11-27):
-/// nothing goes under 90 % of the budget; from there only what was idle for
-/// 20 s, just enough to come down to 88 %; from 95 % what was idle for 5 s,
-/// down to 90 %. The rule this replaced (from 85 %, everything idle for 5 s
+/// nothing goes under the texture queue's line (`crate::resource`
+/// `room_percent`, 96 % of the budget); from there only what was idle for
+/// 20 s, just enough to come down 2 % below it; from 2 % above it what was
+/// idle for 5 s, down to it. (With the line at 90 % and the queue's at 90
+/// too, run 0fdf401 let 116,965 go and made 23,864 again with 1.3 GB of
+/// the budget never used.) The rule this replaced (from 85 %, everything idle for 5 s
 /// down to 80 %: some 660 MB at a time on this card) let go 505,734 host
 /// copies (54 GB) in a 37-minute session and made 169,939 of them (19 GB)
 /// again: textures behind the camera went and came back as it turned.
 pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
+    vram_keep_at(budget, used, crate::resource::room_percent())
+}
+
+/// [`vram_keep`] with the line at `line` % of the budget.
+fn vram_keep_at(budget: u64, used: u64, line: u64) -> (u64, u64) {
     const KEPT_MS: u64 = 600_000;
     const IDLE_MS: u64 = 20_000;
     const SHORT_MS: u64 = 5_000;
@@ -181,12 +189,12 @@ pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
         return (SHORT_MS, u64::MAX);
     }
     let share = |percent: u64| budget / 100 * percent;
-    if used < share(90) {
+    if used < share(line) {
         (KEPT_MS, u64::MAX)
-    } else if used < share(95) {
-        (IDLE_MS, used - share(88))
+    } else if used < share(line + 2) {
+        (IDLE_MS, used - share(line - 2))
     } else {
-        (SHORT_MS, used - share(90))
+        (SHORT_MS, used - share(line))
     }
 }
 
@@ -11587,14 +11595,18 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
 
     #[test]
     fn textures_are_kept_while_the_card_has_room() {
-        use super::vram_keep;
+        use super::vram_keep_at;
         let gib = 1 << 30;
-        assert_eq!(vram_keep(100 * gib, 89 * gib).0, 600_000);
-        // Past it: the longest idle ones, enough to come down.
-        assert_eq!(vram_keep(100 * gib, 92 * gib), (20_000, 4 * gib));
-        assert_eq!(vram_keep(100 * gib, 96 * gib), (5_000, 6 * gib));
-        assert_eq!(vram_keep(100 * gib, 120 * gib), (5_000, 30 * gib));
-        assert_eq!(vram_keep(0, 7).0, 5_000);
+        let keep = |budget, used| vram_keep_at(budget, used, 96);
+        assert_eq!(keep(100 * gib, 95 * gib).0, 600_000);
+        // Past the line: the longest idle ones, enough to come down.
+        assert_eq!(keep(100 * gib, 97 * gib), (20_000, 3 * gib));
+        assert_eq!(keep(100 * gib, 98 * gib), (5_000, 2 * gib));
+        assert_eq!(keep(100 * gib, 120 * gib), (5_000, 24 * gib));
+        assert_eq!(keep(0, 7).0, 5_000);
+        // The line follows the texture queue's.
+        assert_eq!(vram_keep_at(100 * gib, 89 * gib, 90).0, 600_000);
+        assert_eq!(vram_keep_at(100 * gib, 91 * gib, 90), (20_000, 3 * gib));
     }
 
     #[test]
