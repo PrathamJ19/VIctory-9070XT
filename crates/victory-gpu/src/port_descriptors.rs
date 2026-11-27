@@ -355,7 +355,7 @@ pub(crate) fn missed(index: u32, handle: u64, view: bool, tabled: bool) {
     MISSED_ALL.fetch_add(1, Relaxed);
     let rip = a.writers.get(((handle - a.start) >> 16) as usize).map_or(0, |w| w.load(Relaxed));
     let (base, size) = (IMAGE[0].load(Relaxed), IMAGE[1].load(Relaxed));
-    let writer = if rip >= base && rip < base + size { format!("title+{:#x}", rip - base) } else if rip != 0 { format!("{rip:#x} (not the title's)") } else { "not known (no fault on its block)".into() };
+    let writer = writer_name(rip, base, size);
     {
         let mut by = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
         *by.entry(writer.clone()).or_default() += 1;
@@ -368,6 +368,87 @@ pub(crate) fn missed(index: u32, handle: u64, view: bool, tabled: bool) {
             "renderer port 2: a view record in the title's heap that no store told of (found by the fallback; made now)"
         );
     }
+}
+
+/// The title's instructions that write the frame allocator's own
+/// bookkeeping into the heap's memory (game_scarlett_master.exe 1.0.2.1,
+/// image offsets; read with `dumpbin /disasm`, 2026-11-27). They are often
+/// the first write to a block after it is guarded, so the fault names them
+/// as its block's writer ([`faulted`]), but they write no view record: the
+/// record [`missed`] found was written later in the same block by code
+/// that did not fault.
+const BOOKKEEPING: [(usize, &str); 3] = [
+    // +0x188430: a 24-byte node from the frame allocator (+0x4d9f400),
+    // pushed on a list: `mov [rbx], rdx`.
+    (0x18_849c, "a list node of the frame allocator's"),
+    // +0x4e9b480: a 24-byte footer at the end of a block it hands out:
+    // `mov qword ptr [r14], 0`.
+    (0x4e9_b4e2, "a block footer of the frame allocator's"),
+    // A 0x40-byte object from an allocator's `Allocate(0x40, 0x10)`, filled
+    // a dword at a time: `mov [rbx], eax`.
+    (0x49_478d, "a 0x40-byte object of an allocator's"),
+];
+
+/// Who wrote the block of a record [`missed`] found, as said in the log: an
+/// instruction of the title (`title+<offset>`, with what it writes when it
+/// is one of [`BOOKKEEPING`]), of a module (`<module>+<offset>`), or of
+/// executable memory no module holds. Cached by address.
+fn writer_name(rip: usize, base: usize, size: usize) -> String {
+    if rip == 0 {
+        return "not known (no fault on its block)".into();
+    }
+    if rip >= base && rip < base + size {
+        let at = rip - base;
+        return match BOOKKEEPING.iter().find(|(o, _)| *o == at) {
+            Some((_, what)) => format!("title+{at:#x} ({what}: the block's first write, not the record's writer)"),
+            None => format!("title+{at:#x}"),
+        };
+    }
+    static NAMES: std::sync::Mutex<Option<std::collections::HashMap<usize, String>>> = std::sync::Mutex::new(None);
+    let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    names.get_or_insert_with(Default::default).entry(rip).or_insert_with(|| outside_name(rip)).clone()
+}
+
+/// [`writer_name`] for an address outside the title: the module that holds
+/// it and the offset, or the allocation of the memory there.
+#[cfg(windows)]
+fn outside_name(rip: usize) -> String {
+    use windows_sys::Win32::System::LibraryLoader::{
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW,
+        GetModuleHandleExW,
+    };
+    use windows_sys::Win32::System::Memory::{MEM_IMAGE, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    let mut module = std::ptr::null_mut();
+    // SAFETY: an address asked about, not read; the handle is not counted
+    // (UNCHANGED_REFCOUNT), so nothing is to be freed.
+    let found = unsafe {
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, rip as *const u16, &mut module)
+    } != 0;
+    if found && !module.is_null() {
+        let mut path = [0u16; 260];
+        // SAFETY: a buffer of that many characters.
+        let n = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) } as usize;
+        let path = String::from_utf16_lossy(&path[..n.min(path.len())]);
+        let name = path.rsplit(['\\', '/']).next().unwrap_or("a module");
+        return format!("{name}+{:#x} (not the title's)", rip - module as usize);
+    }
+    let mut info = MEMORY_BASIC_INFORMATION::default();
+    // SAFETY: a query about an address, into a buffer of that size.
+    let asked = unsafe { VirtualQuery(rip as *const _, &mut info, size_of_val(&info)) } != 0;
+    if asked {
+        let kind = match info.Type {
+            MEM_PRIVATE => "private memory",
+            MEM_IMAGE => "an image no module list holds",
+            _ => "mapped memory",
+        };
+        return format!("{rip:#x} (not the title's: {kind}, allocation {:#x}+{:#x})", info.AllocationBase as usize, rip - info.AllocationBase as usize);
+    }
+    format!("{rip:#x} (not the title's)")
+}
+
+#[cfg(not(windows))]
+fn outside_name(rip: usize) -> String {
+    format!("{rip:#x} (not the title's)")
 }
 
 /// The runtime's own `memcpy` and `memmove` ([`import`]).
@@ -570,6 +651,25 @@ mod tests {
 
     /// The marked heap is one for the process: its tests one at a time.
     static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// A missed record's writer is named: the title's offset (and what a
+    /// bookkeeping store writes), a module and its offset, or the
+    /// allocation of memory no module holds.
+    #[test]
+    fn writers_are_named_by_module_and_offset() {
+        let (base, size) = (0x1_4000_0000usize, 0x100_0000usize);
+        assert_eq!(writer_name(0, base, size), "not known (no fault on its block)");
+        assert_eq!(writer_name(base + 0x1234, base, size), "title+0x1234");
+        assert!(writer_name(base + 0x18_849c, base, size).starts_with("title+0x18849c (a list node of the frame allocator's"));
+        // An instruction of a system module.
+        let ours = windows_sys::Win32::System::LibraryLoader::GetModuleHandleExW as *const () as usize;
+        let named = writer_name(ours, base, size);
+        assert!(named.to_ascii_lowercase().contains(".dll+0x"), "{named}");
+        // Private memory.
+        let mem = vec![0u8; 64];
+        let named = writer_name(mem.as_ptr() as usize + 8, base, size);
+        assert!(named.contains("private memory, allocation 0x"), "{named}");
+    }
 
     #[test]
     fn marks_layout_is_what_the_stores_read() {
