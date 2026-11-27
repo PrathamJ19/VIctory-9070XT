@@ -543,7 +543,14 @@ pub(crate) fn sync_heaps() {
                     };
                     if check {
                         // Renderer port #2's fallback: what no mark told of.
-                        crate::port_descriptors::missed(index, start + u64::from(index) * step, !samplers && word(0) == VIEW_TAG, host.copied_tabled(index, frame));
+                        // (Other records, 45,000 a frame, are counted here and
+                        // told once: one counter for six threads was a
+                        // contended line at each.)
+                        if !samplers && word(0) == VIEW_TAG {
+                            crate::port_descriptors::missed(index, start + u64::from(index) * step, true, host.copied_tabled(index, frame));
+                        } else {
+                            out.others += 1;
+                        }
                     }
                     if !samplers && word(0) == VIEW_TAG {
                         // A draw's own table: the draw makes what it
@@ -599,6 +606,7 @@ pub(crate) fn sync_heaps() {
             kinds[0] += part.nothing;
             later += part.wait.len() as u64;
             mirrored += part.make.len() as u64;
+            crate::port_descriptors::others_changed(part.others);
             wait.append(&mut part.wait);
             make.append(&mut part.make);
             for (kind, n) in kinds.iter_mut().zip(part.kinds) {
@@ -721,6 +729,8 @@ struct SyncPart {
     ns: [u64; 3],
     /// Pages read in place not all there ([`SYNC_SHORT`]).
     short: u64,
+    /// Renderer port #2's fallback: changed records that are no views.
+    others: u64,
 }
 
 /// Pages [`sync_heaps`] gives a thread at a time.

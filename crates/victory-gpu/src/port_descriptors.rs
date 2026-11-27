@@ -397,6 +397,13 @@ pub(crate) fn to_check(frame: u64) -> Vec<usize> {
 /// ([`to_check`]): 0 when its budget covers what the title writes.
 static BACKLOG: AtomicU64 = AtomicU64::new(0);
 
+/// The fallback found `n` changed records that are no views (a job's, at once).
+pub(crate) fn others_changed(n: u64) {
+    if n != 0 {
+        CHECKED[2].fetch_add(n, Relaxed);
+    }
+}
+
 /// The fallback found slot `index` (at `handle`) with a new record: a view
 /// record that no mark told of is counted and said.
 pub(crate) fn missed(index: u32, handle: u64, view: bool, tabled: bool) {
