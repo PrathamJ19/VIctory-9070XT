@@ -5311,12 +5311,21 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         drop(map);
         return loose(address, end, len <= 1, any);
     };
-    copy_in(map, key)
+    copy_in(map, key, false)
 }
 
 /// The copy of the title buffer `key`, made if it has none yet; `map` is
 /// [`BUFFERS`] written, let go to make the copy aside ([`made_aside`]).
-fn copy_in(mut map: std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, usize), Entry>>, key: (u64, usize)) -> Option<Arc<Shadow>> {
+///
+/// `ahead` ([`copy_ahead`]'s thread, as the title declares the buffer): a
+/// buffer the title's memory in place is wanted for (renderer port 1, or
+/// `VICTORY_INPLACE=2` for one that is not big) is placed if it can be, and
+/// otherwise left without a copy for its first use to make. Placing it can
+/// fail only for now (its pages not committed yet, no view of them yet):
+/// a copy made then would stay one, and the card would read a copy sent up
+/// at every submission where it could read the title's memory (with
+/// `VICTORY_PORT_WIDE=1` that is every buffer).
+fn copy_in(mut map: std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, usize), Entry>>, key: (u64, usize), ahead: bool) -> Option<Arc<Shadow>> {
     let entry = map.get_mut(&key)?;
     if entry.shadow.is_none() {
         let len = entry.end - key.0;
@@ -5337,6 +5346,9 @@ fn copy_in(mut map: std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, usize), 
         if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
+        }
+        if ahead && (crate::port::wanted(key.0, len) || !big && crate::inplace::level() >= 2) {
+            return None;
         }
         if copy_unlocked() || copy_ahead() {
             drop(map);
@@ -5428,7 +5440,7 @@ fn ahead() {
             }
         };
         if matches!(buffers_read().get(&key), Some(Entry { shadow: None, .. })) {
-            let _ = copy_in(buffers(), key);
+            let _ = copy_in(buffers(), key, true);
         }
     }
 }
@@ -5503,10 +5515,10 @@ mod aside_tests {
         let start = unsafe { mem::VirtualAlloc(std::ptr::null(), LEN, mem::MEM_RESERVE | mem::MEM_COMMIT, mem::PAGE_READWRITE) } as u64;
         assert_ne!(start, 0);
         register(0x5252, start, LEN as u64);
-        let made = copy_in(buffers(), (start, 0x5252)).expect("a copy");
+        let made = copy_in(buffers(), (start, 0x5252), false).expect("a copy");
         assert!(Arc::ptr_eq(&find(start + 512, 1024).expect("the map's"), &made));
         unregister(0x5252, start);
-        assert!(copy_in(buffers(), (start, 0x5252)).is_none());
+        assert!(copy_in(buffers(), (start, 0x5252), false).is_none());
     }
 }
 
