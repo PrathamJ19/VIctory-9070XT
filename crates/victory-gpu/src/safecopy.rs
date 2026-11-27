@@ -39,6 +39,60 @@ std::arch::global_asm!(
     "mov rsi, r10",
     "mov rdi, r11",
     "ret",
+    ".globl victory_safe_stream",
+    ".globl victory_safe_stream_at",
+    ".globl victory_safe_stream_after",
+    ".globl victory_safe_stream_failed",
+    // As victory_safe_copy, for 128 bytes or more, with AVX2: the head up to
+    // a 32-byte aligned destination and the tail with rep movsb, the rest
+    // in 128-byte blocks of non-temporal stores; a store fence on both
+    // exits. A fault anywhere from _at to _after is taken as one in rep
+    // movsb is (the handler resumes the instruction or sends it to _failed).
+    "victory_safe_stream:",
+    "mov r10, rsi",
+    "mov r11, rdi",
+    "mov rdi, rcx",
+    "mov rsi, rdx",
+    "mov rcx, rdi",
+    "neg rcx",
+    "and rcx, 31",
+    "sub r8, rcx",
+    "victory_safe_stream_at:",
+    "rep movsb",
+    "mov rcx, r8",
+    "shr rcx, 7",
+    "jz 3f",
+    "2:",
+    "vmovdqu ymm0, ymmword ptr [rsi]",
+    "vmovdqu ymm1, ymmword ptr [rsi + 32]",
+    "vmovdqu ymm2, ymmword ptr [rsi + 64]",
+    "vmovdqu ymm3, ymmword ptr [rsi + 96]",
+    "vmovntdq ymmword ptr [rdi], ymm0",
+    "vmovntdq ymmword ptr [rdi + 32], ymm1",
+    "vmovntdq ymmword ptr [rdi + 64], ymm2",
+    "vmovntdq ymmword ptr [rdi + 96], ymm3",
+    "add rsi, 128",
+    "add rdi, 128",
+    "dec rcx",
+    "jnz 2b",
+    "3:",
+    "mov rcx, r8",
+    "and rcx, 127",
+    "rep movsb",
+    "victory_safe_stream_after:",
+    "sfence",
+    "vzeroupper",
+    "mov eax, 1",
+    "mov rsi, r10",
+    "mov rdi, r11",
+    "ret",
+    "victory_safe_stream_failed:",
+    "sfence",
+    "vzeroupper",
+    "xor eax, eax",
+    "mov rsi, r10",
+    "mov rdi, r11",
+    "ret",
     ".globl victory_safe_put",
     ".globl victory_safe_put_at",
     ".globl victory_safe_put_after",
@@ -173,19 +227,76 @@ std::arch::global_asm!(
     "ret",
 );
 
-/// A copy of our own memory (no fault expected): `rep movsb` from 2 KiB up,
-/// else the library's copy. On a Ryzen 9 5950X with DDR4-3600, 1 MiB pieces
-/// of a 256 MiB set: `rep movsb` 19.1 GB/s, the library's `memcpy` 12.4
-/// (it reads every line it stores into first); one thread uses the whole
-/// memory bus either way. The snapshots alone are some 100 MB a frame.
-/// `VICTORY_BULK_COPY=0`: the library's copy, as before.
+/// How [`bulk`] copies (`VICTORY_BULK_COPY`): 0 the library's copy, 1
+/// `rep movsb` from 2 KiB up, 2 (unset, with AVX2) non-temporal stores from
+/// 4 KiB up.
+fn bulk_way() -> u8 {
+    static WAY: OnceLock<u8> = OnceLock::new();
+    *WAY.get_or_init(|| match std::env::var("VICTORY_BULK_COPY").as_deref().map(str::trim) {
+        Ok("0") => 0,
+        Ok("1" | "movsb") => 1,
+        _ if std::arch::is_x86_feature_detected!("avx2") => 2,
+        _ => 1,
+    })
+}
+
+/// Copies `len` bytes with 32-byte non-temporal stores, the destination's
+/// unaligned head and the tail with the library's copy, then a store fence
+/// (the stores are weakly ordered: whoever is told of the copy after this
+/// returns sees all of it).
+///
+/// # Safety
+/// As [`std::ptr::copy_nonoverlapping`]; the processor has AVX2.
+#[target_feature(enable = "avx2")]
+unsafe fn stream(src: *const u8, dst: *mut u8, len: usize) {
+    use std::arch::x86_64::{__m256i, _mm_sfence, _mm256_loadu_si256, _mm256_stream_si256};
+    let head = dst.align_offset(32).min(len);
+    // SAFETY: the caller's ranges, cut into a head, a body of 128-byte
+    // blocks with a 32-byte aligned destination, and a tail.
+    unsafe {
+        std::ptr::copy_nonoverlapping(src, dst, head);
+        let (src, dst, left) = (src.add(head), dst.add(head), len - head);
+        let body = left & !127;
+        let mut i = 0;
+        while i < body {
+            let s = src.add(i).cast::<__m256i>();
+            let d = dst.add(i).cast::<__m256i>();
+            let (a, b, c, e) = (_mm256_loadu_si256(s), _mm256_loadu_si256(s.add(1)), _mm256_loadu_si256(s.add(2)), _mm256_loadu_si256(s.add(3)));
+            _mm256_stream_si256(d, a);
+            _mm256_stream_si256(d.add(1), b);
+            _mm256_stream_si256(d.add(2), c);
+            _mm256_stream_si256(d.add(3), e);
+            i += 128;
+        }
+        std::ptr::copy_nonoverlapping(src.add(body), dst.add(body), left - body);
+    }
+    _mm_sfence();
+}
+
+/// A copy of our own memory (no fault expected), into memory the CPU does
+/// not read again soon (host copies the card reads, snapshots compared
+/// after the card has run).
+///
+/// Measured on this PC (Ryzen 9 5950X, DDR4-3600, 2026-11-27, test
+/// `rate_tests::bulk_rates`, 256 MiB copied in pieces): from 4 KiB to
+/// 512 KiB pieces the library's copy and `rep movsb` both ran at 12-13 GB/s
+/// (they read every line they store into first), non-temporal stores at
+/// 19-22 GB/s; from 2 MiB on all three about 21 GB/s. The snapshots alone
+/// are some 100 MB a frame, in pieces of 64 KiB and up. So: non-temporal
+/// stores from 4 KiB up (`VICTORY_BULK_COPY` unset or 2), `rep movsb` from
+/// 2 KiB up (`=1`, as before), the library's copy (`=0`).
 ///
 /// # Safety
 /// As [`std::ptr::copy_nonoverlapping`].
 #[inline]
 pub(crate) unsafe fn bulk(src: *const u8, dst: *mut u8, len: usize) {
-    static ON: OnceLock<bool> = OnceLock::new();
-    if len >= 2048 && *ON.get_or_init(|| std::env::var_os("VICTORY_BULK_COPY").is_none_or(|v| v != "0")) {
+    let way = bulk_way();
+    if way == 2 && len >= 4096 {
+        // SAFETY: the caller's; AVX2 was detected.
+        unsafe { stream(src, dst, len) };
+        return;
+    }
+    if len >= 2048 && way != 0 {
         // SAFETY: the caller's ranges; `rep movsb` forward, direction flag
         // clear as the ABI keeps it.
         unsafe {
@@ -208,6 +319,10 @@ unsafe extern "system" {
     fn victory_safe_copy_at();
     fn victory_safe_copy_after();
     fn victory_safe_copy_failed();
+    fn victory_safe_stream(dst: *mut u8, src: *const u8, len: usize) -> u32;
+    fn victory_safe_stream_at();
+    fn victory_safe_stream_after();
+    fn victory_safe_stream_failed();
     fn victory_safe_put(dst: *mut u8, was: *const u8, now: *const u8, blocks: usize) -> u32;
     fn victory_safe_put_at();
     fn victory_safe_put_after();
@@ -426,6 +541,13 @@ pub(crate) fn on() -> bool {
 /// Of the two ranges, what is not title memory must be valid, and no Rust
 /// reference may cover the destination. [`on`] must have been asked.
 pub(crate) unsafe fn copy(dst: *mut u8, src: *const u8, len: usize) -> bool {
+    // From 4 KiB, non-temporal stores (as [`bulk`]'s, `VICTORY_BULK_COPY`):
+    // 20-22 GB/s against 12-13 for `rep movsb` in the 64 KiB pieces copies
+    // of title memory are made in, on this PC's DDR4.
+    if len >= 4096 && bulk_way() == 2 {
+        // SAFETY: as below; AVX2 was detected, and the length is over 128.
+        return unsafe { victory_safe_stream(dst, src, len) != 0 };
+    }
     // SAFETY: a fault on either side leaves through the failing exit
     // ([`failing_exit`]); the rest is the caller's.
     unsafe { victory_safe_copy(dst, src, len) != 0 }
@@ -437,6 +559,10 @@ pub(crate) fn failing_exit(at: usize) -> Option<usize> {
     let (from, to) = (victory_safe_copy_at as *const () as usize, victory_safe_copy_after as *const () as usize);
     if (from..to).contains(&at) {
         return Some(victory_safe_copy_failed as *const () as usize);
+    }
+    let (from, to) = (victory_safe_stream_at as *const () as usize, victory_safe_stream_after as *const () as usize);
+    if (from..to).contains(&at) {
+        return Some(victory_safe_stream_failed as *const () as usize);
     }
     let (from, to) = (victory_safe_put_at as *const () as usize, victory_safe_put_after as *const () as usize);
     if (from..to).contains(&at) {
@@ -928,5 +1054,83 @@ mod tests {
         let merged = unsafe { merge(at as *mut u8, now.as_ptr(), held.as_mut_ptr(), 4096, false) };
         assert!(!merged.there);
         assert!(guarded(at), "the merge's fault cleared the guard flag");
+    }
+}
+
+/// Diagnostics: copy rates on this machine, `rep movsb` against the
+/// library's copy and non-temporal AVX stores (`cargo test --release -p
+/// victory-gpu --lib -- --ignored bulk_rates --nocapture`).
+#[cfg(test)]
+mod rate_tests {
+    /// Copies `len` bytes with 32-byte non-temporal stores (`dst` 32-byte
+    /// aligned, `len` a multiple of 128), then a store fence.
+    #[target_feature(enable = "avx2")]
+    unsafe fn stream(src: *const u8, dst: *mut u8, len: usize) {
+        use std::arch::x86_64::*;
+        let mut i = 0;
+        while i < len {
+            // SAFETY: the caller's ranges.
+            unsafe {
+                let a = _mm256_loadu_si256(src.add(i).cast());
+                let b = _mm256_loadu_si256(src.add(i + 32).cast());
+                let c = _mm256_loadu_si256(src.add(i + 64).cast());
+                let d = _mm256_loadu_si256(src.add(i + 96).cast());
+                _mm256_stream_si256(dst.add(i).cast(), a);
+                _mm256_stream_si256(dst.add(i + 32).cast(), b);
+                _mm256_stream_si256(dst.add(i + 64).cast(), c);
+                _mm256_stream_si256(dst.add(i + 96).cast(), d);
+            }
+            i += 128;
+        }
+        _mm_sfence();
+    }
+
+    /// [`super::bulk`] copies every byte and nothing past the range, for
+    /// sizes around its thresholds and every alignment of either side.
+    #[test]
+    fn bulk_copies_every_byte_and_no_more() {
+        let src: Vec<u8> = (0..70_000u32).map(|i| (i * 7 + 3) as u8).collect();
+        for len in [0usize, 1, 31, 127, 2047, 2048, 4095, 4096, 4097, 4224, 5000, 65_536, 65_571] {
+            for (s, d) in [(0usize, 0usize), (1, 0), (0, 1), (5, 17), (31, 33)] {
+                let mut dst = vec![0xeeu8; len + 128];
+                // SAFETY: inside both vectors.
+                unsafe { super::bulk(src.as_ptr().add(s), dst.as_mut_ptr().add(d), len) };
+                assert_eq!(&dst[d..d + len], &src[s..s + len], "{len} bytes from +{s} to +{d}");
+                assert!(dst[..d].iter().all(|&b| b == 0xee), "before the range, {len} bytes");
+                assert!(dst[d + len..].iter().all(|&b| b == 0xee), "after the range, {len} bytes");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bulk_rates() {
+        const SET: usize = 256 << 20;
+        for piece in [4usize << 10, 16 << 10, 64 << 10, 256 << 10, 512 << 10, 1 << 20, 2 << 20, 8 << 20] {
+            let src = vec![7u8; SET];
+            let mut dst = vec![0u8; SET + 64];
+            let off = dst.as_ptr().align_offset(32);
+            let mut rate = |f: &dyn Fn(*const u8, *mut u8, usize)| {
+                let mut best = f64::MAX;
+                for _ in 0..5 {
+                    let t = std::time::Instant::now();
+                    let mut at = 0;
+                    while at < SET {
+                        f(src[at..].as_ptr(), dst[off + at..].as_mut_ptr(), piece);
+                        at += piece;
+                    }
+                    best = best.min(t.elapsed().as_secs_f64());
+                }
+                SET as f64 / best / 1e9
+            };
+            // SAFETY: each copy stays inside `src` and `dst`.
+            let lib = rate(&|s, d, n| unsafe { std::ptr::copy_nonoverlapping(s, d, n) });
+            let movsb = rate(&|s, d, n| unsafe { std::arch::asm!("rep movsb", inout("rcx") n => _, inout("rdi") d => _, inout("rsi") s => _, options(nostack, preserves_flags)) });
+            let new = rate(&|s, d, n| unsafe { super::bulk(s, d, n) });
+            let safe_old = rate(&|s, d, n| unsafe { super::victory_safe_copy(d, s, n); });
+            let safe_new = rate(&|s, d, n| unsafe { super::copy(d, s, n); });
+            let nt = rate(&|s, d, n| unsafe { stream(s, d, n) });
+            println!("pieces of {} KiB: library {lib:.1} GB/s, rep movsb {movsb:.1} GB/s, non-temporal {nt:.1} GB/s, bulk now {new:.1} GB/s; safe copy before {safe_old:.1}, now {safe_new:.1}", piece >> 10);
+        }
     }
 }
