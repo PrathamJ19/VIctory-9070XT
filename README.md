@@ -185,6 +185,29 @@ renders at 2/3 of the output and upscales otherwise: 1280x720 at 1080p).
 185 MB graphics heap, which was refused in some starts (the title's assert at
 image+0x19f4f58).
 
+### Taken from Victory-Grimkaaah (2026-11-27)
+
+Same base, newer fixes ([Grimkaaah/Victory-Grimkaaah](https://github.com/Grimkaaah/Victory-Grimkaaah)):
+
+- `VICTORY_PORT_CONSTANTS_ORDER` (on with port 1; `=0` off): an indirect
+  execution whose arguments the card reads in the title's memory is clamped
+  alone, right before it runs. In a batch it read the records before the
+  title's culling passes wrote them: trees and palms missing for frames.
+- `VICTORY_REAPER=1`: landed host lists reset, and retired objects dropped, on
+  a thread of their own (`victory-reaper`).
+- `VICTORY_TEXBACK_FREE=1`: texture read-backs without the global mapping lock.
+- `VICTORY_COPY_AHEAD=1`: a title buffer's host copy is made when the title
+  declares it (`victory-ahead`), not at the first draw that names it.
+- `VICTORY_FILL_FORWARD=1`: a fill behind a copy at its place takes that copy's
+  bytes instead of waiting for flights.
+
+All off by default but the first. The 9070 XT launchers set them, with the
+fork's `UP_QUEUE`, `SUBMIT_FRAMES=2`, `SUBMIT_DEPTH=128` and `PLACED_ORDER`.
+`Run VIctory 9070XT (No RT, old settings).bat` is No RT without them;
+`(No RT, Grimkaaah settings)` is the fork's own set (no port 2, nothing above
+4 GiB in place). Not ported: `VICTORY_VSYNC` (this tree has
+`VICTORY_PRESENT_TEARING`), the fill and cost traces.
+
 ## How to run it
 
 You need Windows 10/11 x64, a CPU with AVX2, a Direct3D 12 GPU with shader
@@ -261,6 +284,9 @@ commits taken from elsewhere name the commit and its author.
   every view of a page (with Spexivus, joroyt and tightfall), and Joshua Odom's
   reads into title memory.
 - **Geckomacabre** and **cxy0072019-sketch**: the texture read-back.
+- **[Grimkaaah/Victory-Grimkaaah](https://github.com/Grimkaaah/Victory-Grimkaaah)**: the in-place
+  indirect order, the reaper (after mgrein a2cf68bb), free texture read-backs, copies made ahead,
+  forwarded fills.
 - **[XCL](https://github.com/ivall/xcl)** (GPL-2.0-only) was read for how the same
   title behaves under another layer; no code of it is here.
 - This fork's changes were made with [Claude Code](https://claude.com/claude-code).
