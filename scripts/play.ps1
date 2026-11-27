@@ -65,6 +65,17 @@ if (Test-Path $toml) {
     $line = Select-String -Path $toml -Pattern "^\s*cache_dir\s*=\s*['""](.+)['""]" | Select-Object -First 1
     if ($line) { $crashedFile = Join-Path $line.Matches[0].Groups[1].Value 'pipelines\crashed-pipelines.txt' }
 }
+# Each run's log also goes to a file (VICTORY_LOG_FILE), beside the title's data:
+# <data_dir>\logs\session-<date>-<time>.log, unless -More names one.
+if (Test-Path $toml) {
+    $dataLine = Select-String -Path $toml -Pattern "^\s*data_dir\s*=\s*['""](.+)['""]" | Select-Object -First 1
+    if ($dataLine -and -not $More.ContainsKey('VICTORY_LOG_FILE')) {
+        $logs = Join-Path $dataLine.Matches[0].Groups[1].Value 'logs'
+        New-Item -ItemType Directory -Force $logs | Out-Null
+        $env:VICTORY_LOG_FILE = Join-Path $logs ("session-{0}.log" -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
+        Write-Host "This run's log: $env:VICTORY_LOG_FILE"
+    }
+}
 function Get-CrashedCount { if ($crashedFile -and (Test-Path $crashedFile)) { @(Get-Content $crashedFile).Count } else { 0 } }
 Push-Location (Join-Path $PSScriptRoot '..')   # victory.toml is looked for here
 try {
@@ -72,7 +83,11 @@ try {
         # The same settings as the run below: they are part of what the
         # driver's cache keys a pipeline by (the translations, the roots).
         Write-Host 'Precaching shaders: pipelines not yet in the driver''s cache are compiled now.'
+        # (Not into the run's log: its workers would each make the file anew.)
+        $runLog = $env:VICTORY_LOG_FILE
+        Remove-Item Env:VICTORY_LOG_FILE -ErrorAction SilentlyContinue
         & $victory warm @WarmArgs
+        if ($runLog) { $env:VICTORY_LOG_FILE = $runLog }
         if ($PrecacheOnly) { return }
     }
     for ($try = 0; ; $try++) {
