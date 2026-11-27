@@ -162,6 +162,29 @@ in the runs; glitches are what to look for. `VICTORY_RELAY=0` with it (and
 image+0x19f4f58. Unlocking 60 fps (`VICTORY_FRAME_INTERVAL_MS=16.667`) cost
 6 ms a frame at 66 ms: worth trying again near 33.
 
+### The shaders AMD's RDNA4 compiler crashes on (2026-11-27)
+
+Of the title's 83,730 pipelines, 70 ended a `victory warm` process (one pipeline
+a process, every pass on): 66 ped `CS_RaytracingResolve` compute shaders and 4
+tree shaders (`bvh_skinning` tree animation, tree-attached particles). Bisected
+with `VICTORY_WARM_ONLY`: the clean-up pass REUSE (4) makes the 66 crash it; with
+every other default pass (`59`) they compile. `translation-overrides.txt` in the
+shader cache's folder gives them that (`shader_cache::override_for`, keyed apart).
+The 4 tree shaders crash with no passes at all and with every other translator
+switch, so they stay on the skip lists.
+
+### Play-session numbers and the texture changes (2026-11-27)
+
+A 37-minute session (Series X, 1080p output, in place): median 72 ms a frame,
+505,734 host copies of textures let go and 169,939 made again under the
+Belobug eviction rule. `vram_keep` now keeps everything under 90 % of the budget;
+the texture cap starts at 90 %. `VICTORY_RENDER_SCALE=1.0` with
+`VICTORY_OUTPUT=2560x1440` renders the Series X profile at a full 1440p (it
+renders at 2/3 of the output and upscales otherwise: 1280x720 at 1080p).
+`VICTORY_LOW_HOLD_MB` (320) keeps address space below 4 GiB for the title's
+185 MB graphics heap, which was refused in some starts (the title's assert at
+image+0x19f4f58).
+
 ## How to run it
 
 You need Windows 10/11 x64, a CPU with AVX2, a Direct3D 12 GPU with shader
