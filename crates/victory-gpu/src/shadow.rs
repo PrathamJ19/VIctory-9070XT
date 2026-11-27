@@ -1430,7 +1430,7 @@ fn for_pieces_of(from: usize, to: usize, mut f: impl FnMut(usize, usize)) {
 /// Both ranges are valid for `len` bytes and do not overlap.
 unsafe fn copy_wide(src: *const u8, dst: *mut u8, len: usize) {
     const PER_THREAD: usize = 16 << 20;
-    let threads = (len / PER_THREAD).clamp(1, 6);
+    let threads = (len / PER_THREAD).clamp(1, bus_threads());
     if threads == 1 {
         // SAFETY: the caller's.
         unsafe { crate::safecopy::bulk(src, dst, len) };
@@ -1631,6 +1631,33 @@ pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) 
 /// About this many bytes to a piece of work for [`wide`].
 const WIDE_JOB: usize = 1 << 20;
 
+/// How many threads copy or compare memory at once
+/// (`VICTORY_BUS_THREADS=<n>`, 3 if not given): big copies ([`copy_wide`],
+/// [`copy_jobs`]) and the compares of snapshots ([`find_pieces`]) are cut
+/// into at most that many pieces of work. The other work of the kept
+/// threads (a submission's refreshes, waits on the kernel and on locks)
+/// still goes to all of them ([`wide_threads`]).
+///
+/// Measured on this PC (Ryzen 9 5950X, DDR4-3600, 2026-11-27, test
+/// `safecopy::rate_tests::bulk_threads`, 128 MiB a thread in 1 MiB
+/// pieces): copies 21.4 GB/s on one thread, 22.1 on two, 22.0 on three,
+/// 18.3 on six; compares 19.3, 22.1, 21.4 and 19.4. One or two threads fill
+/// the memory bus, and six ran slower than three while taking cores from
+/// the title.
+fn bus_threads() -> usize {
+    static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *THREADS.get_or_init(|| {
+        std::env::var("VICTORY_BUS_THREADS").ok().and_then(|v| v.trim().parse::<usize>().ok()).map_or(3, |n| n.clamp(1, 16))
+    })
+}
+
+/// The bytes of a piece of work for [`wide`] when `total` bytes are
+/// copied or compared: [`WIDE_JOB`], or more, so that there are at most
+/// [`bus_threads`] pieces.
+fn bus_job(total: usize) -> usize {
+    WIDE_JOB.max(total.div_ceil(bus_threads()))
+}
+
 /// With [`wide_back`]: the snapshots noted while a submission is prepared
 /// (from, to, bytes), taken by [`take_snapshots`].
 static SNAPS: Mutex<Vec<(usize, usize, usize)>> = Mutex::new(Vec::new());
@@ -1649,6 +1676,7 @@ pub(crate) fn take_snapshots() {
 /// `copies` (from, to, bytes) as pieces of work of about [`WIDE_JOB`]
 /// bytes each: long ones cut, short ones together.
 fn copy_jobs(copies: Vec<(usize, usize, usize)>) -> Vec<Job> {
+    let job = bus_job(copies.iter().map(|c| c.2).sum());
     let mut jobs: Vec<Job> = Vec::new();
     let mut group: Vec<(usize, usize, usize)> = Vec::new();
     let mut bytes = 0;
@@ -1667,11 +1695,11 @@ fn copy_jobs(copies: Vec<(usize, usize, usize)>) -> Vec<Job> {
     for (src, dst, len) in copies {
         let mut at = 0;
         while at < len {
-            let n = (WIDE_JOB - bytes).min(len - at);
+            let n = (job - bytes).min(len - at);
             group.push((src + at, dst + at, n));
             at += n;
             bytes += n;
-            if bytes >= WIDE_JOB {
+            if bytes >= job {
                 flush(&mut group, &mut jobs);
                 bytes = 0;
             }
@@ -1751,11 +1779,12 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
         }));
     };
     let count = scans.len();
+    let job = bus_job(scans.iter().map(|s| s.4.saturating_sub(s.3)).sum());
     for (which, (data, before, start, from, to)) in scans.into_iter().enumerate() {
         let (mut at, mut place) = (from, 0);
         while at < to {
             // Cut where pieces end, so that every job sees whole pieces.
-            let room = (WIDE_JOB - bytes).max(PIECE);
+            let room = (job - bytes).max(PIECE);
             let mut next = (at + room).min(to);
             if next < to {
                 next -= (start + next) % PIECE;
@@ -1767,7 +1796,7 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
             bytes += next - at;
             place += 1;
             at = next;
-            if bytes >= WIDE_JOB {
+            if bytes >= job {
                 flush(&mut group, &mut jobs);
                 bytes = 0;
             }

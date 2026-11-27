@@ -1102,6 +1102,61 @@ mod rate_tests {
         }
     }
 
+    /// All threads together: how many it takes to fill the memory bus with
+    /// [`super::bulk`]'s copies (`--ignored bulk_threads --nocapture`).
+    #[test]
+    #[ignore]
+    fn bulk_threads() {
+        const EACH: usize = 128 << 20;
+        const PIECE: usize = 1 << 20;
+        for threads in [1usize, 2, 3, 4, 6, 8] {
+            let bufs: Vec<(Vec<u8>, Vec<u8>)> = (0..threads).map(|_| (vec![7u8; EACH], vec![1u8; EACH])).collect();
+            let mut best = f64::MAX;
+            for _ in 0..3 {
+                let t = std::time::Instant::now();
+                std::thread::scope(|s| {
+                    for (src, dst) in &bufs {
+                        let (src, dst) = (src.as_ptr() as usize, dst.as_ptr() as usize);
+                        s.spawn(move || {
+                            let mut at = 0;
+                            while at < EACH {
+                                // SAFETY: inside this thread's own pair of buffers.
+                                unsafe { super::bulk((src + at) as *const u8, (dst + at) as *mut u8, PIECE) };
+                                at += PIECE;
+                            }
+                        });
+                    }
+                });
+                best = best.min(t.elapsed().as_secs_f64());
+            }
+            println!("{threads} threads: {:.1} GB/s copied in all", (threads * EACH) as f64 / best / 1e9);
+        }
+        // The compare passes (`differ`, read only, two streams): bytes of
+        // each side looked at.
+        for threads in [1usize, 2, 3, 4, 6, 8] {
+            let bufs: Vec<(Vec<u8>, Vec<u8>)> = (0..threads).map(|_| (vec![7u8; EACH], vec![7u8; EACH])).collect();
+            let mut best = f64::MAX;
+            for _ in 0..3 {
+                let t = std::time::Instant::now();
+                std::thread::scope(|s| {
+                    for (a, b) in &bufs {
+                        let (a, b) = (a.as_ptr() as usize, b.as_ptr() as usize);
+                        s.spawn(move || {
+                            let mut at = 0;
+                            while at < EACH {
+                                // SAFETY: inside this thread's own pair of buffers.
+                                assert!(!unsafe { super::differ((a + at) as *const u8, (b + at) as *const u8, PIECE) });
+                                at += PIECE;
+                            }
+                        });
+                    }
+                });
+                best = best.min(t.elapsed().as_secs_f64());
+            }
+            println!("{threads} threads: {:.1} GB/s compared in all", (threads * EACH) as f64 / best / 1e9);
+        }
+    }
+
     #[test]
     #[ignore]
     fn bulk_rates() {
