@@ -336,15 +336,49 @@ fn in_place_alone() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PORT_CONSTANTS_ORDER_ALONE").is_none_or(|v| v != "0"))
 }
 
+/// With [`in_place_order`]: executions with arguments in place that follow
+/// each other with nothing between them but draws whose shaders store to no
+/// buffer (and state changes) are clamped together, in one pass right
+/// before the first of them (`VICTORY_PORT_CONSTANTS_ORDER_RUNS=1`; off by
+/// default, then [`in_place_alone`] decides).
+///
+/// Clamped alone, each such execution was a wait for every earlier shader
+/// write, a pass of ours and another wait: with renderer port 1 wide
+/// (`VICTORY_PORT_WIDE=1`, 2026-11-27, RX 9070 XT, Series X, 1440p) that
+/// was 4,500-6,000 waits a frame, 130 ms a frame against 57 ms with the
+/// ordering off (sessions 12:58 and 13:24): the thread that submits worked
+/// 120-145 ms a frame instead of 42 and the card stood at every wait.
+///
+/// A run is never what `VICTORY_PORT_CONSTANTS_ORDER_ALONE=0` allowed: a
+/// batch that went on past a barrier or a pipeline sync of the title, or
+/// past a dispatch, or one opened by an execution whose arguments are not
+/// in place. Every one of those ends it ([`State::synced`],
+/// [`State::buffers_written`]), as do copies, draws that may store to a
+/// buffer, a wait for a memory value (the list is cut there) and the end of
+/// the host list. Between the run's pass and each of its executions the
+/// card writes no buffer, the title's CPU writes were all in before the
+/// submission, and another queue's writes are ordered with this one only
+/// by a wait for a memory value: what each execution reads is what it would
+/// read clamped alone.
+fn in_place_runs() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_PORT_CONSTANTS_ORDER_RUNS") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PORT_CONSTANTS_ORDER_RUNS").is_some_and(|v| v == "1"))
+}
+
 /// Since the last line: indirect executions with arguments in place, those
-/// clamped alone for it, and the 1 MiB ranges they came from (diagnostics).
-static IN_PLACE_INDIRECT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// of them clamped alone ([`in_place_order`]), the passes that opened a run
+/// ([`in_place_runs`]) and the executions that joined one, and the 1 MiB
+/// ranges they came from (diagnostics).
+static IN_PLACE_INDIRECT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static IN_PLACE_RANGES: std::sync::Mutex<std::collections::BTreeMap<u64, [u64; 3]>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// An indirect execution of `kind` with its arguments at `arguments` in place.
 fn in_place_indirect(arguments: u64, kind: u32) {
     IN_PLACE_INDIRECT[0].fetch_add(1, Ordering::Relaxed);
-    IN_PLACE_INDIRECT[1].fetch_add(u64::from(in_place_order()), Ordering::Relaxed);
     let slot = match kind {
         2 => 1,
         10 => 2,
@@ -357,7 +391,7 @@ fn in_place_indirect(arguments: u64, kind: u32) {
 /// With the frame line: indirect executions with arguments in place per
 /// frame over `frames`, and the ranges most of them came from.
 pub(crate) fn in_place_indirect_line(frames: f64) {
-    let [all, alone] = [0, 1].map(|i| IN_PLACE_INDIRECT[i].swap(0, Ordering::Relaxed));
+    let [all, alone, runs, joined] = [0, 1, 2, 3].map(|i| IN_PLACE_INDIRECT[i].swap(0, Ordering::Relaxed));
     if all == 0 {
         return;
     }
@@ -370,9 +404,12 @@ pub(crate) fn in_place_indirect_line(frames: f64) {
         .map(|(mb, n)| format!("{:#x}+1MiB: {:.0} draws {:.0} dispatches {:.0} mesh", mb << 20, n[0] as f64 / frames, n[1] as f64 / frames, n[2] as f64 / frames))
         .collect();
     tracing::info!(
-        "renderer port 1: indirect executions with arguments or count in place per frame: {:.0}, of them {:.0} clamped after every shader write before them (VICTORY_PORT_CONSTANTS_ORDER); from {} ranges of 1 MiB, the busiest: {}",
+        "renderer port 1: indirect executions with arguments or count in place per frame: {:.0}, of them {:.0} clamped alone after every shader write before them (VICTORY_PORT_CONSTANTS_ORDER), {:.0} in {:.0} runs clamped together right before the first (VICTORY_PORT_CONSTANTS_ORDER_RUNS: {}); from {} ranges of 1 MiB, the busiest: {}",
         all as f64 / frames,
         alone as f64 / frames,
+        (runs + joined) as f64 / frames,
+        runs as f64 / frames,
+        if in_place_runs() { "on" } else { "off" },
         by.len(),
         top.join("; ")
     );
@@ -421,6 +458,10 @@ struct Batch {
     /// Dispatches since, which may have written arguments
     /// (`VICTORY_INDIRECT_BATCH=2`).
     wrote: bool,
+    /// Opened by an execution with arguments in place as a run
+    /// ([`in_place_runs`]): anything but a draw that stores to no buffer
+    /// ends it.
+    run: bool,
 }
 
 /// The host copies arguments were read from last: what a batch opens with,
@@ -3963,7 +4004,7 @@ impl State {
     /// from here on.
     fn buffers_written(&mut self) {
         match &mut self.batch {
-            Some(batch) if batches() == 2 => batch.wrote = true,
+            Some(batch) if batches() == 2 && !batch.run => batch.wrote = true,
             batch => *batch = None,
         }
     }
@@ -3989,7 +4030,7 @@ impl State {
 
     /// The title waits for earlier work (a barrier or a pipeline sync).
     pub(crate) fn synced(&mut self) {
-        if self.batch.as_ref().is_some_and(|b| b.wrote) {
+        if self.batch.as_ref().is_some_and(|b| b.wrote || b.run) {
             self.batch = None;
         }
     }
@@ -4003,6 +4044,7 @@ impl State {
         args: &std::sync::Arc<crate::shadow::Shadow>,
         arguments: u64,
         kind: u32,
+        run: bool,
     ) -> Option<(ID3D12Resource, u64)> {
         const BATCH_USE: usize = usize::MAX - 0x78;
         const DISPATCH: u32 = 2;
@@ -4010,14 +4052,22 @@ impl State {
         if list.first_use(BATCH_USE) {
             self.batch = None;
         }
-        // A draw after dispatches waits for them.
-        if kind != DISPATCH {
-            self.synced();
+        // A draw after dispatches waits for them. (A run has none: a
+        // dispatch ended it.)
+        if kind != DISPATCH && self.batch.as_ref().is_some_and(|b| b.wrote) {
+            self.batch = None;
+        }
+        // An execution with arguments in place joins only a run.
+        if run && self.batch.as_ref().is_some_and(|b| !b.run) {
+            self.batch = None;
         }
         let (id, offset) = (args.id(), args.offset(arguments));
         if let Some(b) = &mut self.batch
             && let Some(at) = b.table.place(id, offset, kind)
         {
+            if run {
+                IN_PLACE_INDIRECT[3].fetch_add(1, Ordering::Relaxed);
+            }
             return Some((b.scratch.clone(), at));
         }
         self.batch = None;
@@ -4025,7 +4075,10 @@ impl State {
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
         let at = table.place(id, offset, kind)?;
-        self.batch = Some(Batch { table, scratch: scratch.clone(), wrote: false });
+        self.batch = Some(Batch { table, scratch: scratch.clone(), wrote: false, run });
+        if run {
+            IN_PLACE_INDIRECT[2].fetch_add(1, Ordering::Relaxed);
+        }
         Some((scratch, at))
     }
 
@@ -4128,13 +4181,16 @@ impl State {
             in_place_indirect(arguments, kind);
         }
         let ordered = in_place && in_place_order();
-        // Alone (`VICTORY_PORT_CONSTANTS_ORDER_ALONE=1`): no batch at all.
-        // Else a batch that a shader writing buffers was recorded after is
-        // not used: a new one is opened here, after it (what
+        // Runs (`VICTORY_PORT_CONSTANTS_ORDER_RUNS=1`, [`in_place_runs`]):
+        // in a run, opened here if none is open. Alone
+        // (`VICTORY_PORT_CONSTANTS_ORDER_ALONE=1`): no batch at all. Else a
+        // batch that a shader writing buffers was recorded after is not
+        // used: a new one is opened here, after it (what
         // `VICTORY_INDIRECT_BATCH=1` does for every batch).
-        let alone = ordered && in_place_alone();
+        let run = ordered && in_place_runs();
+        let alone = ordered && !run && in_place_alone();
         if ordered {
-            if alone || self.batch.as_ref().is_some_and(|b| b.wrote) {
+            if alone || self.batch.as_ref().is_some_and(|b| b.wrote || (run && !b.run)) {
                 self.batch = None;
             }
             self.window = None;
@@ -4142,10 +4198,13 @@ impl State {
         // One record without a count: clamped in a batch (`batches`).
         let batch = if !alone && batches() > 0 && max == 1 && count.is_none() {
             args.refresh(list, arguments, len);
-            self.batched(list, &args, arguments, kind)
+            self.batched(list, &args, arguments, kind, run)
         } else {
             None
         };
+        if ordered && batch.is_none() {
+            IN_PLACE_INDIRECT[1].fetch_add(1, Ordering::Relaxed);
+        }
         if batch.is_some() {
             self.window = None;
         }
@@ -4855,5 +4914,47 @@ mod record_hash_tests {
         // (One record of zeros is among the above.)
         let zeros: Vec<u64> = (2..100).map(|n| of(&vec![[0; 3]; n])).collect();
         assert!(zeros.iter().all(|h| seen.insert(*h)));
+    }
+}
+
+/// [`in_place_runs`]: what ends a run, and what a batch that is not one
+/// outlives (`VICTORY_INDIRECT_BATCH=2`).
+#[cfg(test)]
+mod run_tests {
+    use super::{Batch, State, batches};
+
+    #[test]
+    fn a_run_ends_at_anything_that_may_change_arguments() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let Some((scratch, _)) = host.shared_buffer(1 << 16) else {
+            return;
+        };
+        let open = |s: &mut State, run: bool| {
+            s.batch = Some(Batch { table: Default::default(), scratch: scratch.clone(), wrote: false, run });
+        };
+        let mut s = State::default();
+        // A barrier or a pipeline sync of the title, a dispatch, a copy.
+        open(&mut s, true);
+        s.synced();
+        assert!(s.batch.is_none(), "a sync ends a run");
+        open(&mut s, true);
+        s.buffers_written();
+        assert!(s.batch.is_none(), "a dispatch ends a run");
+        open(&mut s, true);
+        s.copied();
+        assert!(s.batch.is_none(), "a copy ends a run");
+        // A batch of host copies' records outlives a sync with no dispatch
+        // before it, as before.
+        open(&mut s, false);
+        s.synced();
+        assert!(s.batch.is_some(), "a sync with nothing written keeps a batch");
+        s.buffers_written();
+        if batches() == 2 {
+            assert!(s.batch.as_ref().is_some_and(|b| b.wrote), "a dispatch marks a batch");
+            s.synced();
+        }
+        assert!(s.batch.is_none(), "a sync after a dispatch ends a batch");
     }
 }
