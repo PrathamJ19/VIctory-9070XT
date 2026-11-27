@@ -241,6 +241,14 @@ fork's `UP_QUEUE`, `SUBMIT_FRAMES=2`, `SUBMIT_DEPTH=128` and `PLACED_ORDER`.
   instead of 3 ms, so it costs a look at its bytes at refreshes, not a fault
   and two protection changes every frame (708 faults and 1,755 blocks made
   read-only a frame in run f048390).
+- **Room kept on the card, let go when nothing comes:** the texture queue
+  kept up to 3 GB for render targets and 1 GB for card copies of title
+  buffers still to be made, for the whole run. Run 0fdf401 (the card's
+  budget down to 12.6 GB from 13.5 by other programs) kept 638 MB and 531
+  MB so while textures were refused for room 1,130 times (their slots show
+  the flat stand-in meanwhile: the "play dough" look), 116,965 let go and
+  23,864 made again. Each is now kept only until a minute passes with no
+  target, or no copy, made.
 - **The submitting thread's own workers** (`VICTORY_SUBMIT_THREADS=<n>`, 4
   by default; 0 shares the others): its refreshes went into the one queue
   of kept threads behind the list threads' texture refreshes and other

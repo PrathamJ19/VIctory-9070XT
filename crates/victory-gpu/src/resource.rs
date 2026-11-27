@@ -1827,9 +1827,16 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
 /// 238), and the queue was refused from the first world frame on. With
 /// their room kept, the queue stops that much earlier while the world
 /// loads and gets it back as the targets are made.
+///
+/// Once no target has been made for a minute ([`grew_lately`]), none is
+/// kept: run 0fdf401 kept 638 MB this way for the whole run, with the card's
+/// budget down to 12.6 GB (other programs' share), and textures were refused
+/// for room 1,130 times (slots showing the flat stand-in meanwhile), 116,965
+/// let go and 23,864 made again. A target made later is made as before.
 #[cfg(windows)]
 pub(crate) fn targets_room_kept() -> u64 {
     use std::sync::atomic::Ordering::Relaxed;
+    static SEEN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let most = *MOST.get_or_init(|| {
         std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_MB")
@@ -1839,7 +1846,52 @@ pub(crate) fn targets_room_kept() -> u64 {
     });
     // Every host texture's bytes less those of the copies the title fills.
     let targets = HOST_TEXTURES[1].load(Relaxed).saturating_sub(KINDS[1].load(Relaxed));
+    // (In steps of 64 MiB: the two counts move apart and together as
+    // copies come and go.)
+    if !grew_lately(targets >> 26, &SEEN) {
+        return 0;
+    }
     most.saturating_sub(targets)
+}
+
+/// How long room is kept for what is still to come after the last of it
+/// came ([`grew_lately`]).
+const QUIET_MS: u64 = 60_000;
+
+/// Whether `count` went past the most it was before within the last
+/// [`QUIET_MS`]; `seen` holds that most and when it was reached. The first
+/// look counts.
+pub(crate) fn grew_lately(count: u64, seen: &[std::sync::atomic::AtomicU64; 2]) -> bool {
+    grew_by(count, seen, crate::host::now_ms().max(1))
+}
+
+fn grew_by(count: u64, seen: &[std::sync::atomic::AtomicU64; 2], now: u64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    if seen[0].fetch_max(count, Relaxed) < count || seen[1].load(Relaxed) == 0 {
+        seen[1].store(now, Relaxed);
+        return true;
+    }
+    now.saturating_sub(seen[1].load(Relaxed)) < QUIET_MS
+}
+
+#[cfg(test)]
+mod room_kept_tests {
+    use super::{QUIET_MS, grew_by};
+
+    /// Room is kept while things come, and for a minute after the last.
+    #[test]
+    fn room_is_kept_for_a_minute_after_the_last_one_came() {
+        let seen = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+        assert!(grew_by(0, &seen, 1_000), "the first look");
+        assert!(grew_by(0, &seen, 1_000 + QUIET_MS - 1));
+        assert!(!grew_by(0, &seen, 1_000 + QUIET_MS));
+        assert!(grew_by(5, &seen, 2 * QUIET_MS), "another came");
+        assert!(grew_by(5, &seen, 3 * QUIET_MS - 1));
+        // Less than the most is no growth.
+        assert!(grew_by(3, &seen, 3 * QUIET_MS - 1));
+        assert!(!grew_by(3, &seen, 3 * QUIET_MS + 1));
+        assert!(!grew_by(5, &seen, 3 * QUIET_MS + 1));
+    }
 }
 
 /// [`room`] as it was at most a tenth of a second ago, for a question

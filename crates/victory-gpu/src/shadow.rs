@@ -311,6 +311,14 @@ pub(crate) fn card_room_kept() -> u64 {
     if !card_room_kept_on() || !cards() {
         return 0;
     }
+    // None once no copy came (or was turned down) for a minute, as for the
+    // render targets (`crate::resource::targets_room_kept`): 531 MB kept
+    // for copies that never came in run 0fdf401.
+    static CAME: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    let came = CARD_BYTES[0].load(Ordering::Relaxed) + CARD_REFUSED[1].load(Ordering::Relaxed);
+    if !crate::resource::grew_lately(came >> 26, &CAME) {
+        return 0;
+    }
     // Not more than such copies came to in any session, whatever they may
     // come to: on a card of 24 GB a quarter of its budget was kept for them,
     // 5 GB that never came (941 MB in 97 copies after fifteen minutes), and
