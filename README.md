@@ -208,6 +208,37 @@ fork's `UP_QUEUE`, `SUBMIT_FRAMES=2`, `SUBMIT_DEPTH=128` and `PLACED_ORDER`.
 4 GiB in place). Not ported: `VICTORY_VSYNC` (this tree has
 `VICTORY_PRESENT_TEARING`), the fill and cost traces.
 
+### The ordering's cost, port 2's copies, copies for DDR4 (2026-11-27 evening)
+
+- **Measured in the user's sessions (RX 9070 XT, Series X, No RT, 1440p at
+  0.85):** 57 ms a frame before the in-place ordering, 130 ms with it
+  (`VICTORY_PORT_CONSTANTS_ORDER`, on by default): with port 1 wide, 4,500 to
+  6,000 indirect executions a frame were each clamped alone, every one a wait
+  for every earlier shader write, a pass and another wait. The submitting
+  thread worked 120-145 ms a frame instead of 42.
+- `VICTORY_PORT_CONSTANTS_ORDER_RUNS=1` (`draw.rs`, `in_place_runs`): such
+  executions that follow each other with nothing between them but draws
+  whose shaders store to no buffer are clamped in one pass right before the
+  first. A run ends at every barrier and pipeline sync of the title, a
+  dispatch, a copy, a storing draw, a cut list and a new host list (stricter
+  than `ORDER_ALONE=0`, which flickered upstream). The frame line counts
+  executions clamped alone, runs, and executions in runs.
+- `VICTORY_PORT_COPIES=1` (upstream 4da7c0b, 8eaf2dc, 4aeb6d0): the title's
+  own table copies into its view heap mark their slots, so fewer slots show
+  an older view until port 2's fallback finds them. The launchers also set
+  `VICTORY_PORT_DESCRIPTORS_CHECK=32` (32 heap pages a frame instead of 16).
+- **Copies on DDR4** (`safecopy.rs`): on the 5950X with DDR4-3600, from
+  4 KiB to 512 KiB pieces the library's copy and `rep movsb` both ran at
+  12-13 GB/s (each destination line is read before it is stored into), and
+  32-byte non-temporal stores at 19-22 GB/s. `bulk()` (snapshots, host
+  copies) and the safe copy of title memory now use them from 4 KiB:
+  13.2 to 21.8 GB/s in 64 KiB pieces. `VICTORY_BULK_COPY=1`: `rep movsb` as
+  before; `=0`: the library's copy.
+
+Launchers: `Run VIctory 9070XT (No RT).bat` (the one to play), `(No RT,
+strict order)` (ordering alone, to compare the picture), `(No RT, 1080p)`,
+`(Ray Tracing)`; the earlier ones are in `A:\gta666\More launchers`.
+
 ## How to run it
 
 You need Windows 10/11 x64, a CPU with AVX2, a Direct3D 12 GPU with shader
