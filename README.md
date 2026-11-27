@@ -205,7 +205,7 @@ All off by default but the first. The 9070 XT launchers set them, with the
 fork's `UP_QUEUE`, `SUBMIT_FRAMES=2`, `SUBMIT_DEPTH=128` and `PLACED_ORDER`.
 `Run VIctory 9070XT (No RT, old settings).bat` is No RT without them;
 `(No RT, Grimkaaah settings)` is the fork's own set (no port 2, nothing above
-4 GiB in place). Not ported: `VICTORY_VSYNC` (this tree has
+4 GiB in place). Not ported: the fork's vsync switch (this tree has
 `VICTORY_PRESENT_TEARING`), the fill and cost traces.
 
 ### The ordering's cost, port 2's copies, copies for DDR4 (2026-11-27 evening)
