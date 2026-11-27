@@ -261,10 +261,39 @@ impl Table {
 /// which is in state `before` and left in `INDIRECT_ARGUMENT`: after every
 /// earlier shader write (the title's argument passes), before what reads
 /// the clamped records.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn record(
     c: &Clamp,
     l: &ID3D12GraphicsCommandList,
     (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
+    budget: u64,
+    sources: [u64; SOURCES],
+    jobs: u64,
+) {
+    // SAFETY: as [`record_body`]'s, on a plain list.
+    unsafe {
+        l.ResourceBarrier(&lead(dst, before));
+        record_body(c, l, dst, budget, sources, jobs);
+    }
+}
+
+/// The barriers in front of the pass ([`record`]): a wait for every earlier
+/// shader write, and `dst` from `before` to unordered access. The layer's
+/// lists send them through their joiner (`crate::indirect::open_batch`).
+pub(super) fn lead(dst: &ID3D12Resource, before: D3D12_RESOURCE_STATES) -> [D3D12_RESOURCE_BARRIER; 2] {
+    [uav_barrier(), transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]
+}
+
+/// The pass after its barriers ([`lead`]).
+///
+/// # Safety
+/// An open list, `dst` already in unordered access; `c`'s root signature and
+/// pipeline; live buffers: the sources and the table are read in the common
+/// state (promoted).
+pub(super) unsafe fn record_body(
+    c: &Clamp,
+    l: &ID3D12GraphicsCommandList,
+    dst: &ID3D12Resource,
     budget: u64,
     sources: [u64; SOURCES],
     jobs: u64,
@@ -274,13 +303,8 @@ pub(super) fn record(
         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
         D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
     );
-    // SAFETY: an open list; our root signature and pipeline; live buffers:
-    // the sources and the table are read in the common state (promoted).
+    // SAFETY: the caller's.
     unsafe {
-        l.ResourceBarrier(&[
-            uav_barrier(),
-            transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-        ]);
         l.SetComputeRootSignature(&c.root);
         l.SetPipelineState(&c.pso);
         for (i, source) in sources.into_iter().enumerate() {

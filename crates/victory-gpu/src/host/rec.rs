@@ -36,9 +36,10 @@ struct Held(Vec<D3D12_RESOURCE_BARRIER>);
 // SAFETY: borrowed interface pointers of free-threaded objects.
 unsafe impl Send for Held {}
 
-/// Since the last frame-rate line: barrier calls asked for while held, and
-/// calls made of them.
-pub(crate) static STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// Since the last frame-rate line: barrier calls asked for while held, calls
+/// made of them, and waits for every shader write left out as one was held
+/// already ([`waits_for_all`]).
+pub(crate) static STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 pub(crate) struct Rec {
     list: ID3D12GraphicsCommandList,
@@ -77,9 +78,19 @@ impl Rec {
             held.0.clear();
             STATS[1].fetch_add(1, Relaxed);
         }
-        // SAFETY: a plain copy of the descriptions; nothing is released
-        // through them (their pointers are borrowed, `ManuallyDrop`).
-        held.0.extend(barriers.iter().map(|b| unsafe { std::ptr::read(b) }));
+        // A wait for every shader write is held once: those held go in one
+        // call with no work between them, and one such wait in it is a
+        // wait for all that came before the call (a barrier of the title's
+        // right before a clamp's pass, which begins with one too).
+        for b in barriers {
+            if waits_for_all(b) && held.0.iter().any(waits_for_all) {
+                STATS[2].fetch_add(1, Relaxed);
+                continue;
+            }
+            // SAFETY: a plain copy of the description; nothing is released
+            // through it (its pointers are borrowed, `ManuallyDrop`).
+            held.0.push(unsafe { std::ptr::read(b) });
+        }
         STATS[0].fetch_add(1, Relaxed);
         self.any.store(true, Relaxed);
     }
@@ -97,6 +108,13 @@ impl Rec {
         held.0.clear();
         STATS[1].fetch_add(1, Relaxed);
     }
+}
+
+/// Whether `b` is a wait for every earlier shader write (a UAV barrier that
+/// names no resource).
+fn waits_for_all(b: &D3D12_RESOURCE_BARRIER) -> bool {
+    // SAFETY: the union's member is the one `Type` says; a pointer read.
+    b.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV && unsafe { b.Anonymous.UAV.pResource.is_none() }
 }
 
 /// The resource a state change or aliasing names (its interface pointer).
@@ -126,10 +144,43 @@ impl std::ops::Deref for Rec {
 
 /// For the frame-rate line.
 pub(crate) fn line(frames: f64) {
-    let [asked, made] = [0, 1].map(|i| STATS[i].swap(0, Relaxed) as f64 / frames);
+    let [asked, made, joined] = [0, 1, 2].map(|i| STATS[i].swap(0, Relaxed) as f64 / frames);
     if asked > 0.0 {
         tracing::info!(
-            "barrier calls per frame (VICTORY_JOIN_BARRIERS): {asked:.0} asked for, {made:.0} made of them"
+            "barrier calls per frame (VICTORY_JOIN_BARRIERS): {asked:.0} asked for, {made:.0} made of them; {joined:.0} waits for every shader write left out, one being in the same call"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::waits_for_all;
+    use windows::Win32::Graphics::Direct3D12::*;
+
+    /// Only a UAV barrier that names no resource is a wait for every shader
+    /// write; one that names a resource, or a state change, is not.
+    #[test]
+    fn only_an_unnamed_uav_barrier_waits_for_all() {
+        let unnamed = crate::indirect::uav_barrier();
+        assert!(waits_for_all(&unnamed));
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let Some((buffer, _)) = host.shared_buffer(1 << 16) else {
+            return;
+        };
+        let named = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                    // SAFETY: a borrowed pointer, never released through it.
+                    pResource: unsafe { std::mem::transmute_copy(&buffer) },
+                }),
+            },
+        };
+        assert!(!waits_for_all(&named));
+        let change = crate::host::transition(&buffer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        assert!(!waits_for_all(&change));
     }
 }
