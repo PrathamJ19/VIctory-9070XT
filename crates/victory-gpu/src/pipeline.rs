@@ -478,12 +478,14 @@ pub(crate) fn making() -> u64 {
 #[cfg(all(windows, feature = "diagnostics"))]
 static DROPS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 
-/// Shader hashes as printed in the pipeline diagnostics.
+/// Shader hashes as printed in the pipeline diagnostics: separated by commas,
+/// spaces or lines; `#` comments out the rest of a line.
 #[cfg(all(windows, feature = "diagnostics"))]
 fn parse_skip_hashes(value: &str) -> Vec<String> {
     value
-        .split(',')
-        .map(str::trim)
+        .lines()
+        .map(|line| line.split('#').next().unwrap_or(""))
+        .flat_map(|line| line.split(|c: char| c == ',' || c.is_whitespace()))
         .filter(|hash| !hash.is_empty())
         .filter_map(|hash| {
             if hash.len() == 16 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
@@ -499,12 +501,31 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
         .collect()
 }
 
+/// `VICTORY_SKIP_PIPELINES=<hashes>` or `=@<file>` (the hashes in that file,
+/// as [`parse_skip_hashes`] reads them): draws and dispatches of pipelines
+/// with one of those shaders are left out. Looked up on every draw, so kept
+/// as a set (a list of the title's 1,004 ray-tracing resolve shaders was
+/// searched end to end for each).
 #[cfg(all(windows, feature = "diagnostics"))]
 fn skipped_shader(p: &Pipeline) -> Option<&str> {
-    static HASHES: OnceLock<Vec<String>> = OnceLock::new();
+    static HASHES: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
     let hashes = HASHES.get_or_init(|| {
         let value = std::env::var("VICTORY_SKIP_PIPELINES").unwrap_or_default();
-        parse_skip_hashes(&value)
+        let text = match value.trim().strip_prefix('@') {
+            Some(path) => match std::fs::read_to_string(path.trim()) {
+                Ok(text) => text,
+                Err(error) => {
+                    tracing::warn!(path, %error, "VICTORY_SKIP_PIPELINES: the file could not be read");
+                    String::new()
+                }
+            },
+            None => value,
+        };
+        let hashes: std::collections::HashSet<String> = parse_skip_hashes(&text).into_iter().collect();
+        if !hashes.is_empty() {
+            tracing::info!(shaders = hashes.len(), "draws and dispatches of these shaders are left out (VICTORY_SKIP_PIPELINES)");
+        }
+        hashes
     });
     if hashes.is_empty() {
         return None;
@@ -808,6 +829,15 @@ mod tests {
         assert!(super::parse_skip_hashes(" , ").is_empty());
         assert_eq!(
             super::parse_skip_hashes(" 0123456789ABCDEF, 0123456789abcde, xyz, 0011223344556677,"),
+            ["0123456789abcdef", "0011223344556677"]
+        );
+        // As a file holds them: a line each, comments after `#`.
+        assert_eq!(
+            super::parse_skip_hashes("# skipped
+0123456789abcdef  # a name
+
+0011223344556677
+"),
             ["0123456789abcdef", "0011223344556677"]
         );
     }
