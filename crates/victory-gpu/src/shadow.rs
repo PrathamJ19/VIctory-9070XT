@@ -5113,6 +5113,8 @@ fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), 
 
 /// A title buffer exists at `start` (`len` bytes).
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
+    #[cfg(feature = "diagnostics")]
+    DECLARED.lock().unwrap_or_else(|e| e.into_inner()).insert((start, resource), std::time::Instant::now());
     buffers().insert(
         (start, resource),
         Entry {
@@ -5124,7 +5126,62 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
 
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
+    #[cfg(feature = "diagnostics")]
+    DECLARED.lock().unwrap_or_else(|e| e.into_inner()).remove(&(start, resource));
     buffers().remove(&(start, resource));
+}
+
+/// Diagnostics: when each title buffer was declared ([`register`]), to
+/// tell how long before its copy was made it could have been: the world's
+/// first frame hung some 3 s making 113 copies one after another
+/// (2026-11-26, 23:59).
+#[cfg(feature = "diagnostics")]
+static DECLARED: Mutex<BTreeMap<(u64, usize), std::time::Instant>> = Mutex::new(BTreeMap::new());
+
+/// Copies made since the last line ([`made_line`]), by how long before the
+/// title had declared their buffer: under 0.1 s, 1 s, 10 s, a minute, more,
+/// not known; how many, then their bytes, then the microseconds making them
+/// took.
+#[cfg(feature = "diagnostics")]
+static MADE_AGES: [AtomicU64; 18] = [const { AtomicU64::new(0) }; 18];
+
+/// Which of [`MADE_AGES`]' six a copy of a buffer declared `age` seconds
+/// before goes in.
+#[cfg(feature = "diagnostics")]
+fn age_bucket(age: Option<f64>) -> usize {
+    match age {
+        Some(a) if a < 0.1 => 0,
+        Some(a) if a < 1.0 => 1,
+        Some(a) if a < 10.0 => 2,
+        Some(a) if a < 60.0 => 3,
+        Some(_) => 4,
+        None => 5,
+    }
+}
+
+/// The line of [`MADE_AGES`], once a second, when copies were made.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn made_line() {
+    let n: Vec<u64> = MADE_AGES.iter().map(|c| c.swap(0, Ordering::Relaxed)).collect();
+    let copies: u64 = n[..6].iter().sum();
+    if copies == 0 {
+        return;
+    }
+    let part = |i: usize| format!("{} ({} MB, {:.0} ms)", n[i], n[6 + i] >> 20, n[12 + i] as f64 / 1e3);
+    let ahead = [0, 1].map(|i| MADE_AHEAD[i].swap(0, Ordering::Relaxed));
+    tracing::info!(
+        "copies of title buffers made since the last line: {copies} ({} MB, {:.0} ms making them), {} of them ({} MB) made ahead (VICTORY_COPY_AHEAD); the title had declared their buffer under 0.1 s before: {}, under 1 s: {}, under 10 s: {}, under a minute: {}, earlier: {}, not known: {}",
+        n[6..12].iter().sum::<u64>() >> 20,
+        n[12..].iter().sum::<u64>() as f64 / 1e3,
+        ahead[0],
+        ahead[1] >> 20,
+        part(0),
+        part(1),
+        part(2),
+        part(3),
+        part(4),
+        part(5)
+    );
 }
 
 /// The title buffer holding `address`, as (start, length), without making
@@ -5243,7 +5300,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             }
         }
     }
-    let mut map = buffers();
+    let map = buffers();
     let key = map
         .range(..=(address, usize::MAX))
         .rev()
@@ -5254,6 +5311,12 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         drop(map);
         return loose(address, end, len <= 1, any);
     };
+    copy_in(map, key)
+}
+
+/// The copy of the title buffer `key`, made if it has none yet; `map` is
+/// [`BUFFERS`] written, let go to make the copy aside ([`made_aside`]).
+fn copy_in(mut map: std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, usize), Entry>>, key: (u64, usize)) -> Option<Arc<Shadow>> {
     let entry = map.get_mut(&key)?;
     if entry.shadow.is_none() {
         let len = entry.end - key.0;
@@ -5275,54 +5338,248 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
         }
-        let (buffer, data) = host()?.shared_buffer(size)?;
-        crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
-        // A big one, with `cards`: shaders get a buffer in the card's own
-        // memory, and the one just made is the CPU's side.
-        let (buffer, card) = match card_for(size) {
-            Some(on_card) => {
-                crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
-                tracing::info!(
-                    start = format_args!("{:#x}", key.0),
-                    len,
-                    "a buffer's host copy is in the card's memory"
-                );
-                let card = Card {
-                    staging: buffer,
-                    before: Mutex::default(),
-                    dirty: Mutex::default(),
-                    sent: Mutex::default(),
-                touched: Default::default(),
-                    size,
-                };
-                (on_card, Some(card))
+        if copy_unlocked() || copy_ahead() {
+            drop(map);
+            return made_aside(key, len, size);
+        }
+        entry.shadow = Some(made(key, len, size)?);
+    }
+    entry.shadow.clone()
+}
+
+/// Whether the copy of a title buffer is made without [`BUFFERS`] held
+/// (`VICTORY_COPY_UNLOCKED=1`; off by default).
+///
+/// Made with the map written, every view a draw names waited for it, on
+/// every thread: in the world's first frame (2026-11-26, 23:34, a frame of
+/// 4.5 s) the eight threads that translate lists waited 10.1 s in all at
+/// [`lookup`]'s read of the map, mostly while the heap's pass beside the
+/// recording made copies, buffers of up to hundreds of MB the driver
+/// creates and makes resident.
+///
+/// Measured (2026-11-26, 23:59, the same run otherwise): not better. The
+/// frame took 5.6 s; the threads waited 13.7 s at [`made_aside`]'s turn
+/// instead: they ask for the new buffers themselves, and the 113 copies
+/// (1.2 GB) are made one after another in some 3 s. Left off.
+pub(crate) fn copy_unlocked() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_COPY_UNLOCKED") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_COPY_UNLOCKED").is_some_and(|v| v == "1"))
+}
+
+/// Whether the copy of a title buffer is made as soon as the title declares
+/// the buffer, on a thread of its own (`victory-ahead`), instead of at the
+/// first view a draw names in it (`VICTORY_COPY_AHEAD=1`; off by default).
+///
+/// The world's first frame hung 5.2 s (2026-11-27, 00:11) making 3,459
+/// copies (1.1 GB, 2.0 s of making, the translating threads waiting for
+/// them): the title had declared 3,403 of those buffers 10 s to a minute
+/// before, while the loading screen showed. With this every copy is made
+/// aside ([`made_aside`]): the asks for copies made already never wait for
+/// one being made.
+///
+/// Measured (2026-11-27, 00:24, diagnostics build): the frame took 3.9 s
+/// (5.2 s without), 3,399 copies (1 GB) were made while loading and 549
+/// remained, of buffers declared under a second before. Playing, some 100
+/// copies a second are made of buffers the title declares (a few without),
+/// the PC's memory the card shares 0.7 GB more.
+pub(crate) fn copy_ahead() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_COPY_AHEAD").is_some_and(|v| v == "1"))
+}
+
+/// Title buffers declared whose copy [`copy_ahead`] is to make.
+static AHEAD: Mutex<std::collections::VecDeque<(u64, usize)>> = Mutex::new(std::collections::VecDeque::new());
+static AHEAD_MOVED: std::sync::Condvar = std::sync::Condvar::new();
+
+/// The title declared the buffer `resource` at `start` ([`register`]): with
+/// [`copy_ahead`], its copy is made soon on the thread `victory-ahead`.
+pub(crate) fn declared(resource: usize, start: u64) {
+    if !copy_ahead() {
+        return;
+    }
+    static THREAD: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    THREAD.get_or_init(|| {
+        if let Err(e) = std::thread::Builder::new().name("victory-ahead".into()).spawn(ahead) {
+            tracing::warn!(error = %e, "no thread to make copies ahead (VICTORY_COPY_AHEAD)");
+        }
+    });
+    AHEAD.lock().unwrap_or_else(|e| e.into_inner()).push_back((start, resource));
+    AHEAD_MOVED.notify_one();
+}
+
+/// The thread of [`copy_ahead`]: the copy of each buffer declared, if it is
+/// declared still and has none yet.
+fn ahead() {
+    crate::queue::no_drain_here();
+    #[cfg(feature = "diagnostics")]
+    AHEAD_HERE.with(|h| h.set(true));
+    loop {
+        let key = {
+            let mut queue = AHEAD.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                match queue.pop_front() {
+                    Some(key) => break key,
+                    None => queue = AHEAD_MOVED.wait(queue).unwrap_or_else(|e| e.into_inner()),
+                }
             }
-            None => (buffer, None),
         };
-        // SAFETY: a live buffer.
-        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-        if len >= 16 << 20 {
+        if matches!(buffers_read().get(&key), Some(Entry { shadow: None, .. })) {
+            let _ = copy_in(buffers(), key);
+        }
+    }
+}
+
+// Diagnostics: this thread is `ahead`'s (its copies are counted apart).
+#[cfg(feature = "diagnostics")]
+thread_local!(static AHEAD_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
+/// Diagnostics: copies [`ahead`] made since the last line, and their bytes.
+#[cfg(feature = "diagnostics")]
+static MADE_AHEAD: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// [`made`] without [`BUFFERS`] held ([`copy_unlocked`]): the asks for
+/// copies made already go on meanwhile. Those that make one take turns, as
+/// they did for the map, so that the card's room is counted for one copy at
+/// a time. A copy another thread made meanwhile is the one given; for a
+/// buffer the title let go meanwhile, the copy made goes to this ask alone,
+/// as the map's would have.
+fn made_aside(key: (u64, usize), len: u64, size: u64) -> Option<Arc<Shadow>> {
+    static MAKING: Mutex<()> = Mutex::new(());
+    let _turn = MAKING.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(Entry { shadow: Some(shadow), .. }) = buffers_read().get(&key) {
+        return Some(shadow.clone());
+    }
+    let shadow = made(key, len, size)?;
+    let mut map = buffers();
+    match map.get_mut(&key) {
+        Some(entry) => Some(entry.shadow.get_or_insert(shadow).clone()),
+        None => Some(shadow),
+    }
+}
+
+#[cfg(test)]
+mod aside_tests {
+    use super::{find, made_aside, register, unregister};
+    use std::sync::Arc;
+
+    /// Eight threads that ask at once for the copy of a buffer that has
+    /// none get one copy, and the map holds it after.
+    #[test]
+    fn a_copy_made_aside_is_one_for_all_who_ask_at_once() {
+        use windows_sys::Win32::System::Memory as mem;
+        if crate::host::host().is_none() {
+            return;
+        }
+        const LEN: usize = 1 << 20;
+        // SAFETY: a plain allocation of our own, never freed.
+        let start = unsafe { mem::VirtualAlloc(std::ptr::null(), LEN, mem::MEM_RESERVE | mem::MEM_COMMIT, mem::PAGE_READWRITE) } as u64;
+        assert_ne!(start, 0);
+        register(0x5151, start, LEN as u64);
+        let (key, size) = ((start, 0x5151), (LEN as u64).next_multiple_of(1 << 16));
+        let made: Vec<_> = std::thread::scope(|s| {
+            let asks: Vec<_> = (0..8).map(|_| s.spawn(move || made_aside(key, LEN as u64, size))).collect();
+            asks.into_iter().map(|a| a.join().unwrap().expect("a copy")).collect()
+        });
+        assert!(made.iter().all(|m| Arc::ptr_eq(m, &made[0])), "one copy for all");
+        assert!(Arc::ptr_eq(&find(start + 4096, 256).expect("the map's"), &made[0]), "the map holds it");
+        unregister(0x5151, start);
+    }
+
+    /// The copy made for a declared buffer before anything asks for it (as
+    /// `ahead` makes it) is the one the asks get; a buffer let go gets none.
+    #[test]
+    fn a_copy_made_before_any_ask_is_the_one_asks_get() {
+        use super::{buffers, copy_in};
+        use windows_sys::Win32::System::Memory as mem;
+        if crate::host::host().is_none() {
+            return;
+        }
+        const LEN: usize = 1 << 20;
+        // SAFETY: a plain allocation of our own, never freed.
+        let start = unsafe { mem::VirtualAlloc(std::ptr::null(), LEN, mem::MEM_RESERVE | mem::MEM_COMMIT, mem::PAGE_READWRITE) } as u64;
+        assert_ne!(start, 0);
+        register(0x5252, start, LEN as u64);
+        let made = copy_in(buffers(), (start, 0x5252)).expect("a copy");
+        assert!(Arc::ptr_eq(&find(start + 512, 1024).expect("the map's"), &made));
+        unregister(0x5252, start);
+        assert!(copy_in(buffers(), (start, 0x5252)).is_none());
+    }
+}
+
+/// A copy of the title buffer at `key.0` (`len` bytes, `size` rounded up):
+/// a buffer the CPU writes, and with [`cards`], for a big one, one in the
+/// card's memory that shaders use.
+fn made(key: (u64, usize), len: u64, size: u64) -> Option<Arc<Shadow>> {
+    #[cfg(feature = "diagnostics")]
+    let began = std::time::Instant::now();
+    let shadow = make(key, len, size);
+    #[cfg(feature = "diagnostics")]
+    if shadow.is_some() {
+        let age = DECLARED.lock().unwrap_or_else(|e| e.into_inner()).get(&key).map(|t| t.elapsed().as_secs_f64());
+        let at = age_bucket(age);
+        MADE_AGES[at].fetch_add(1, Ordering::Relaxed);
+        MADE_AGES[6 + at].fetch_add(size, Ordering::Relaxed);
+        MADE_AGES[12 + at].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+        if AHEAD_HERE.with(|h| h.get()) {
+            MADE_AHEAD[0].fetch_add(1, Ordering::Relaxed);
+            MADE_AHEAD[1].fetch_add(size, Ordering::Relaxed);
+        }
+    }
+    shadow
+}
+
+/// [`made`]'s work.
+fn make(key: (u64, usize), len: u64, size: u64) -> Option<Arc<Shadow>> {
+    let (buffer, data) = host()?.shared_buffer(size)?;
+    crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
+    // A big one, with `cards`: shaders get a buffer in the card's own
+    // memory, and the one just made is the CPU's side.
+    let (buffer, card) = match card_for(size) {
+        Some(on_card) => {
+            crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
             tracing::info!(
                 start = format_args!("{:#x}", key.0),
                 len,
-                "large buffer copied to the host"
+                "a buffer's host copy is in the card's memory"
             );
-        } else {
-            tracing::debug!(
-                start = format_args!("{:#x}", key.0),
-                len,
-                "buffer copied to the host"
-            );
+            let card = Card {
+                staging: buffer,
+                before: Mutex::default(),
+                dirty: Mutex::default(),
+                sent: Mutex::default(),
+            touched: Default::default(),
+                size,
+            };
+            (on_card, Some(card))
         }
-        let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
-        shadow.card = card;
-        let shadow = Arc::new(shadow);
-        if shadow.card.is_some() {
-            CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
-        }
-        entry.shadow = Some(shadow);
+        None => (buffer, None),
+    };
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    if len >= 16 << 20 {
+        tracing::info!(
+            start = format_args!("{:#x}", key.0),
+            len,
+            "large buffer copied to the host"
+        );
+    } else {
+        tracing::debug!(
+            start = format_args!("{:#x}", key.0),
+            len,
+            "buffer copied to the host"
+        );
     }
-    entry.shadow.clone()
+    let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
+    shadow.card = card;
+    let shadow = Arc::new(shadow);
+    if shadow.card.is_some() {
+        CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
+    }
+    Some(shadow)
 }
 
 /// Titles also use memory outside any buffer object as GPU memory (

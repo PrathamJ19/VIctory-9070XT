@@ -69,17 +69,64 @@ struct Ticket {
 static TICKETS: Mutex<Vec<Weak<Ticket>>> = Mutex::new(Vec::new());
 static TRACKING: AtomicBool = AtomicBool::new(false);
 
+/// Invalidations asked for so far, whether or not a ticket was there
+/// ([`Target::new`] with [`free`] looks whether one came while it read the
+/// texture's place).
+static ASKED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether texture read-backs are tracked and landed without the runtime's
+/// lock on changes of mapping (`crate::watch::title_memory_reading`):
+/// `VICTORY_TEXBACK_FREE=1`, off by default; `VICTORY_AB` can turn it on and
+/// off while the title runs. That lock is global: the title's page mappings
+/// (`CopyPageMappings`, `XMemMapPhysicalPages`, about 14 ms a frame in the
+/// world, one call up to 34 ms) hold it to write, whatever pages they
+/// change. In a timeline of the world (Series X, RX 7900 XTX, run `chrono`
+/// at 300 s) the thread that lands flights waited for it 173 ms in
+/// [`land`], about four fifths of its "read-backs, telling the title", and
+/// the threads that record lists 151 ms in [`Target::new`]: the title is
+/// told its submissions are done that much later. What the lock kept from
+/// changing, the ticket's pages, is kept by [`TICKETS`] instead: the
+/// runtime says so ([`remapped`]) before it unmaps a page and after it maps
+/// one, and that takes [`TICKETS`].
+fn free() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_TEXBACK_FREE") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXBACK_FREE").is_some_and(|v| v == "1"))
+}
+
 fn track(owner: usize, at: usize, end: usize) -> Arc<Ticket> {
     let ticket = Arc::new(Ticket { owner, at, end, valid: AtomicBool::new(true) });
     let mut tickets = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
     tickets.retain(|weak| weak.strong_count() != 0);
     tickets.push(Arc::downgrade(&ticket));
-    TRACKING.store(true, Ordering::Relaxed);
+    TRACKING.store(true, Ordering::SeqCst);
     ticket
 }
 
+/// [`track`] if no invalidation was asked for since [`ASKED`] said `since`;
+/// `None` if one was (it may be of these pages: the caller looks again).
+/// Under [`TICKETS`], as invalidations are: one asked for after this has
+/// the ticket to look at.
+fn track_since(owner: usize, at: usize, end: usize, since: u64) -> Option<Arc<Ticket>> {
+    let mut tickets = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
+    if ASKED.load(Ordering::SeqCst) != since {
+        return None;
+    }
+    let ticket = Arc::new(Ticket { owner, at, end, valid: AtomicBool::new(true) });
+    tickets.retain(|weak| weak.strong_count() != 0);
+    tickets.push(Arc::downgrade(&ticket));
+    Some(ticket)
+}
+
 fn invalidate(matches: impl Fn(&Ticket) -> bool) {
-    if !TRACKING.load(Ordering::Relaxed) {
+    // Counted first, and [`TRACKING`] looked at after: a [`Target::new`]
+    // that set it before reading [`ASKED`] either sees this count or has its
+    // ticket looked at below.
+    ASKED.fetch_add(1, Ordering::SeqCst);
+    if !TRACKING.load(Ordering::SeqCst) {
         return;
     }
     TICKETS.lock().unwrap_or_else(|e| e.into_inner()).retain(|weak| {
@@ -114,6 +161,20 @@ impl Target {
     pub(crate) fn new(resource: This) -> Option<Self> {
         // Keep the host copy independently of the title's resource lifetime.
         let copy = crate::resource::host_copy(resource)?;
+        // ([`free`]) Without the runtime's lock: the ticket is kept only if
+        // no invalidation was asked for while the texture's place was read;
+        // a few tries, then the lock as before.
+        if free() {
+            TRACKING.store(true, Ordering::SeqCst);
+            for _ in 0..4 {
+                let since = ASKED.load(Ordering::SeqCst);
+                let (layout, at, size) = crate::resource::title_texture(resource)?;
+                let end = at.checked_add(size).filter(|&end| at != 0 && end > at)?;
+                if let Some(ticket) = track_since(resource as usize, at, end, since) {
+                    return Some(Self { copy, layout, ticket });
+                }
+            }
+        }
         let _mapping = crate::watch::title_memory_reading();
         let (layout, at, size) = crate::resource::title_texture(resource)?;
         let end = at.checked_add(size).filter(|&end| at != 0 && end > at)?;
@@ -199,15 +260,13 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
 
 /// Once the list has run, tile its texels back into the same title allocation.
 pub(crate) fn land(back: &Back) {
-    static COPIED: AtomicU64 = AtomicU64::new(0);
-    static STALE: AtomicU64 = AtomicU64::new(0);
+    if free() && land_free(back) {
+        return;
+    }
     let _mapping = crate::watch::title_memory_reading();
     let _ticket_guard = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
     if !back.ticket.valid.load(Ordering::Acquire) {
-        let skipped = STALE.fetch_add(1, Ordering::Relaxed) + 1;
-        if skipped.is_power_of_two() {
-            tracing::info!(skipped, "skipping texture readbacks whose title allocation changed");
-        }
+        stale();
         return;
     }
     let (at, end) = back.range();
@@ -217,11 +276,93 @@ pub(crate) fn land(back: &Back) {
     if !crate::host::read_into(at as *const u8, &mut tiled) {
         return;
     }
+    if !tile_into(back, &mut tiled) {
+        return;
+    }
+    crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true);
+    landed(size);
+}
+
+/// Texture read-backs landed, and those left for a stale ticket.
+static COPIED: AtomicU64 = AtomicU64::new(0);
+static STALE: AtomicU64 = AtomicU64::new(0);
+
+fn stale() {
+    let skipped = STALE.fetch_add(1, Ordering::Relaxed) + 1;
+    if skipped.is_power_of_two() {
+        tracing::info!(skipped, "skipping texture readbacks whose title allocation changed");
+    }
+}
+
+fn landed(size: usize) {
+    let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
+    if copied == 1 || copied.is_multiple_of(128) {
+        tracing::info!(copied, bytes = size, "texture readback landed");
+    }
+}
+
+/// [`land`] without the runtime's lock on changes of mapping ([`free`]).
+/// The texels are read back and tiled with no lock held; the ticket's last
+/// look and the write into title memory are done under [`TICKETS`], which
+/// the runtime takes ([`remapped`]) before it unmaps a page and after it
+/// maps one: no change of the ticket's pages comes between them, and one
+/// that came before has made the ticket stale. The write goes through the
+/// kernel, once, so that nothing here faults into a handler that waits for
+/// a change of mapping (which may be waiting for [`TICKETS`]).
+///
+/// True if the read-back was landed or left as stale (or could not be
+/// tiled, as in [`land`]); false if it could not be done so (title memory
+/// away for a moment while the runtime changes a mapping beside it, a guard
+/// put back meanwhile): the caller lands it the old way.
+fn land_free(back: &Back) -> bool {
+    if !back.ticket.valid.load(Ordering::Acquire) {
+        stale();
+        return true;
+    }
+    let (at, end) = back.range();
+    let size = end - at;
+    let mut tiled = vec![0u8; size];
+    // Keep title bytes the subresources do not cover.
+    if !crate::host::read_into(at as *const u8, &mut tiled) {
+        return false;
+    }
+    if !tile_into(back, &mut tiled) {
+        return true;
+    }
+    // The kernel's write must not meet a guarded block: they are opened
+    // first, with no lock of ours held (a refresh that guards one again
+    // meanwhile fails the write below, and the old way lands it).
+    crate::watch::writing(at, size);
+    let written = {
+        let _tickets = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
+        if !back.ticket.valid.load(Ordering::Acquire) {
+            None
+        } else {
+            Some(crate::host::write_title_once(at as *mut u8, tiled.as_ptr(), size))
+        }
+    };
+    match written {
+        None => {
+            stale();
+            true
+        }
+        Some(true) => {
+            landed(size);
+            true
+        }
+        Some(false) => false,
+    }
+}
+
+/// Tiles the texels `back` read back into `tiled`, the texture's title
+/// memory as it is laid out there; false if they could not be (the
+/// read-back buffer not mapped, or a level not tiled: said once).
+fn tile_into(back: &Back, tiled: &mut [u8]) -> bool {
     let mut data = std::ptr::null_mut();
     // SAFETY: our read-back buffer, written by the list that has run.
     unsafe {
         if back.buffer.Map(0, None, Some(&mut data)).is_err() || data.is_null() {
-            return;
+            return false;
         }
     }
     for (i, (footprint, &rows)) in back.footprints.iter().zip(&back.rows).enumerate() {
@@ -231,21 +372,17 @@ pub(crate) fn land(back: &Back) {
         let len = pitch * rows as usize * f.Depth as usize;
         // SAFETY: the subresource's part of the mapped buffer.
         let linear = unsafe { std::slice::from_raw_parts(data.cast::<u8>().add(footprint.Offset as usize), len) };
-        if let Err(e) = back.layout.tile(&mut tiled, mip, slice, linear, pitch, pitch * rows as usize) {
+        if let Err(e) = back.layout.tile(&mut *tiled, mip, slice, linear, pitch, pitch * rows as usize) {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(?e, mip, slice, "a texture copied back could not be tiled"));
             // SAFETY: mapped above.
             unsafe { back.buffer.Unmap(0, None) };
-            return;
+            return false;
         }
     }
     // SAFETY: mapped above.
     unsafe { back.buffer.Unmap(0, None) };
-    crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true);
-    let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
-    if copied == 1 || copied.is_multiple_of(128) {
-        tracing::info!(copied, bytes = size, "texture readback landed");
-    }
+    true
 }
 
 
@@ -269,5 +406,61 @@ mod tests {
         released(93);
         assert!(!far.valid.load(Ordering::Acquire));
         assert!(track(94, 0x2000, 0x3000).valid.load(Ordering::Acquire));
+    }
+
+    /// [`Target::new`] with [`free`]: a ticket is not kept if an
+    /// invalidation was asked for while the texture's place was read; one
+    /// that is kept is invalidated by a later change of its pages.
+    #[test]
+    fn tickets_tracked_without_the_mapping_lock_miss_no_invalidation() {
+        const AT: usize = 0x7_7000_0000;
+        TRACKING.store(true, Ordering::SeqCst);
+        let since = ASKED.load(Ordering::SeqCst);
+        // An invalidation between the read of the place and the ticket.
+        remapped(AT, 0x1000);
+        assert!(track_since(191, AT, AT + 0x1000, since).is_none());
+        // Nothing in between (other tests may invalidate meanwhile: tried
+        // again, as `Target::new` does).
+        let ticket = (0..1000)
+            .find_map(|_| track_since(192, AT, AT + 0x1000, ASKED.load(Ordering::SeqCst)))
+            .expect("a ticket with no invalidation in between");
+        assert!(ticket.valid.load(Ordering::Acquire));
+        remapped(AT + 0x2000, 0x1000);
+        assert!(ticket.valid.load(Ordering::Acquire));
+        remapped(AT + 0xff0, 0x20);
+        assert!(!ticket.valid.load(Ordering::Acquire));
+    }
+
+    /// The kernel's write [`land`] uses with [`free`]: it fails, with no
+    /// fault, into a page that is read-only or not there, and writes all
+    /// the bytes into one that is writable.
+    #[test]
+    fn the_kernels_write_fails_on_pages_it_cannot_write() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, VirtualAlloc,
+            VirtualFree, VirtualProtect,
+        };
+        const PAGE: usize = 0x1000;
+        let bytes: Vec<u8> = (0..2 * PAGE).map(|i| i as u8).collect();
+        // SAFETY: a fresh reservation of three pages, the first two committed.
+        let base = unsafe {
+            let base = VirtualAlloc(std::ptr::null(), 3 * PAGE, MEM_RESERVE, PAGE_NOACCESS);
+            assert!(!base.is_null());
+            assert!(!VirtualAlloc(base, 2 * PAGE, MEM_COMMIT, PAGE_READWRITE).is_null());
+            base.cast::<u8>()
+        };
+        assert!(crate::host::write_title_once(base, bytes.as_ptr(), 2 * PAGE));
+        // SAFETY: committed, readable pages of ours.
+        assert_eq!(unsafe { std::slice::from_raw_parts(base, 2 * PAGE) }, &bytes[..]);
+        // Into the third page, reserved only.
+        // SAFETY: the kernel checks the range.
+        assert!(!crate::host::write_title_once(unsafe { base.add(PAGE) }, bytes.as_ptr(), 2 * PAGE));
+        let mut old = 0;
+        // SAFETY: our own committed page.
+        assert!(unsafe { VirtualProtect(base.cast(), PAGE, PAGE_READONLY, &mut old) } != 0);
+        assert!(!crate::host::write_title_once(base, bytes.as_ptr(), PAGE));
+        assert!(crate::host::write_title_once(base, std::ptr::null(), 0));
+        // SAFETY: the reservation made above.
+        unsafe { VirtualFree(base.cast(), 0, MEM_RELEASE) };
     }
 }

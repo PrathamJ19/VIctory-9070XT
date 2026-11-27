@@ -901,14 +901,18 @@ pub(super) fn log(frames: f64) {
         return;
     }
     let d: Vec<f64> = DONE.iter().map(|d| d.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    let forwarded = place::FORWARDED.swap(0, Ordering::Relaxed) as f64 / frames;
     tracing::info!(
         "steps done on the card instead of waiting for flights, per frame (VICTORY_CARD_STEPS={}): {:.2} fills, {:.2} buffer \
-         copies, {:.1} KB; {:.2} submissions refused and waited",
+         copies, {:.1} KB; {:.2} submissions refused and waited; {forwarded:.2} fills took the bytes of a copy at its place \
+         ahead of them (VICTORY_FILL_FORWARD: {}, VICTORY_PLACED_ORDER: {})",
         stage(),
         d[0],
         d[1],
         d[2] / 1024.0,
         d[3],
+        if place::forwarding() { "on" } else { "off" },
+        if placed_order() { "on" } else { "off" },
     );
     #[cfg(feature = "diagnostics")]
     {
