@@ -76,3 +76,6 @@
 *.swp
 Thumbs.db
 .DS_Store
+
+# The texture store experiment of 2026-11-26 wrote here (VICTORY_TEXTURE_STORE=1 is a folder).
+/1/
