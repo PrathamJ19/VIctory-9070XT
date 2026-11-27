@@ -430,7 +430,7 @@ pub(crate) fn store(context: &mut windows_sys::Win32::System::Diagnostics::Debug
 pub(crate) fn store_caught(
     context: &mut windows_sys::Win32::System::Diagnostics::Debug::CONTEXT,
     at: usize,
-    told: impl FnOnce(usize, usize, usize),
+    told: impl FnOnce(usize, usize, usize, [usize; 2]),
 ) -> bool {
     let rip = context.Rip as usize;
     let mut code = [0u8; 15];
@@ -457,9 +457,47 @@ pub(crate) fn store_caught(
     if put != Beside::Done || !done {
         return false;
     }
-    told(store.at, store.size, rip);
+    told(store.at, store.size, rip, callers(context));
     context.Rip += store.len as u64;
     true
+}
+
+/// The instructions of the two frames above the one `context` is in (0
+/// where not known): who called the copy routine whose store faulted. As the
+/// crash reporter unwinds (`victory_loader::crash`), on a copy of the
+/// context, within a mebibyte of its stack.
+pub(crate) fn callers(context: &windows_sys::Win32::System::Diagnostics::Debug::CONTEXT) -> [usize; 2] {
+    use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, RtlLookupFunctionEntry, RtlVirtualUnwind, UNW_FLAG_NHANDLER};
+    /// `RtlVirtualUnwind` stores the context 16 bytes at a time.
+    #[repr(C, align(16))]
+    struct Aligned(CONTEXT);
+    let mut aligned = Aligned(*context);
+    let c = &mut aligned.0;
+    let (low, high) = (context.Rsp as usize, (context.Rsp as usize).saturating_add(1 << 20));
+    let mut out = [0usize; 2];
+    for slot in &mut out {
+        let rsp = c.Rsp as usize;
+        if rsp < low || rsp + 8 > high {
+            break;
+        }
+        let mut image = 0;
+        // SAFETY: looks up the function table entry covering `Rip`, if any.
+        let entry = unsafe { RtlLookupFunctionEntry(c.Rip, &mut image, std::ptr::null_mut()) };
+        if entry.is_null() {
+            // A leaf: its return address is on top. SAFETY: within the stack.
+            c.Rip = unsafe { (rsp as *const u64).read() };
+            c.Rsp += 8;
+        } else {
+            let (mut data, mut frame) = (std::ptr::null_mut(), 0);
+            // SAFETY: `entry` belongs to `image`; the context is our copy.
+            unsafe { RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, c.Rip, entry, c, &mut data, &mut frame, std::ptr::null_mut()) };
+        }
+        if c.Rip == 0 {
+            break;
+        }
+        *slot = c.Rip as usize;
+    }
+    out
 }
 
 #[cfg(test)]

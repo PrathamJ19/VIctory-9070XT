@@ -439,8 +439,12 @@ pub(crate) fn missed(index: u32, handle: u64, view: bool, tabled: bool) {
     // is caught some frames on.
     let own = own_writer(handle);
     match own {
-        Some(own) => {
-            let name = own_name(own, base, size);
+        Some((own, via)) => {
+            let mut name = own_name(own, base, size);
+            if via[0] != 0 {
+                let vias: Vec<String> = via.iter().filter(|&&v| v != 0).map(|&v| own_name(v, base, size)).collect();
+                name = format!("{name} called from {}", vias.join(" < "));
+            }
             let k = CAUGHT[3].fetch_add(1, Relaxed);
             *OWN_WRITERS.lock().unwrap_or_else(|e| e.into_inner()).entry(name.clone()).or_default() += 1;
             if k < 20 || k.is_power_of_two() {
@@ -500,8 +504,12 @@ struct Catch {
     stores: AtomicU32,
     /// The heap's first record whose first byte lies in the block.
     first: AtomicU64,
-    /// By record from `first` on: the instruction that stored into it last (0: none).
+    /// By record from `first` on: the instruction that stored into it last
+    /// (0: none); the one that stored its first word (its tag) last, and the
+    /// two frames above that one (a copy routine's callers).
     by_record: [AtomicU64; RECORDS],
+    by_tag: [AtomicU64; RECORDS],
+    tag_via: [[AtomicU64; 2]; RECORDS],
 }
 
 static CATCH: [Catch; CATCHES] = [const {
@@ -511,6 +519,8 @@ static CATCH: [Catch; CATCHES] = [const {
         stores: AtomicU32::new(0),
         first: AtomicU64::new(0),
         by_record: [const { AtomicU64::new(0) }; RECORDS],
+        by_tag: [const { AtomicU64::new(0) }; RECORDS],
+        tag_via: [const { [const { AtomicU64::new(0) }; 2] }; RECORDS],
     }
 }; CATCHES];
 
@@ -570,7 +580,7 @@ fn arm_now(handle: u64, frame: u64) {
         }
         c.stores.store(0, Relaxed);
         c.armed.store(frame, Relaxed);
-        c.by_record.iter().for_each(|r| r.store(0, Relaxed));
+        c.by_record.iter().chain(&c.by_tag).chain(c.tag_via.iter().flatten()).for_each(|r| r.store(0, Relaxed));
         c.first.store((block * crate::watch::PAGE as u64).saturating_sub(start).div_ceil(32), Relaxed);
         c.block.store(block + 1, Release);
         CAUGHT_NOW.fetch_add(1, Relaxed);
@@ -602,20 +612,21 @@ pub(crate) fn catching(at: usize) -> bool {
     at >= start && at < start + len && catch_of(at).is_some_and(|c| c.stores.load(Relaxed) < CATCH_STORES)
 }
 
-/// The catcher did a store of `size` bytes at `at` by the instruction at `rip`.
-pub(crate) fn caught(at: usize, size: usize, rip: usize) {
+/// The catcher did a store of `size` bytes at `at` by the instruction at
+/// `rip`, whose frame's callers are `via`.
+pub(crate) fn caught(at: usize, size: usize, rip: usize, via: [usize; 2]) {
     CAUGHT[1].fetch_add(1, Relaxed);
-    note_store(at as u64, size.max(1) as u64, rip as u64, true);
+    note_store(at as u64, size.max(1) as u64, rip as u64, via, true);
 }
 
 /// A store the catcher could not do: its instruction is noted for the record
 /// at `at` (the block is opened then, and the later ones go unseen).
-pub(crate) fn caught_not_done(at: usize, rip: usize) {
+pub(crate) fn caught_not_done(at: usize, rip: usize, via: [usize; 2]) {
     CAUGHT[2].fetch_add(1, Relaxed);
-    note_store(at as u64, 1, rip as u64, false);
+    note_store(at as u64, 1, rip as u64, via, false);
 }
 
-fn note_store(at: u64, size: u64, rip: u64, counted: bool) {
+fn note_store(at: u64, size: u64, rip: u64, via: [usize; 2], counted: bool) {
     let Some(c) = catch_of(at) else { return };
     if counted {
         c.stores.fetch_add(1, Relaxed);
@@ -626,21 +637,57 @@ fn note_store(at: u64, size: u64, rip: u64, counted: bool) {
     }
     let first = c.first.load(Relaxed);
     for record in record_of(at, start)..=record_of(at + size - 1, start) {
-        if let Some(slot) = record.checked_sub(first).and_then(|r| c.by_record.get(r as usize)) {
-            slot.store(rip, Relaxed);
+        let Some(r) = record.checked_sub(first).map(|r| r as usize).filter(|&r| r < RECORDS) else {
+            continue;
+        };
+        c.by_record[r].store(rip, Relaxed);
+        // The store wrote the record's first word: its tag.
+        let tag = start + record * 32;
+        if at <= tag && tag < at + size {
+            c.by_tag[r].store(rip, Relaxed);
+            for (slot, via) in c.tag_via[r].iter().zip(via) {
+                slot.store(via as u64, Relaxed);
+            }
         }
     }
 }
 
-/// The instruction that stored into the record at `handle` last, if its
-/// block is being caught and the catcher saw it.
-fn own_writer(handle: u64) -> Option<usize> {
+/// Of the record at `handle`, if its block is being caught and the catcher
+/// saw a store into it: the instruction that wrote its first word last and
+/// that store's callers, else the instruction that stored into it last.
+fn own_writer(handle: u64) -> Option<(usize, [usize; 2])> {
     let c = catch_of(handle)?;
     let start = MARKS.start.load(Relaxed);
-    let record = record_of(handle, start).checked_sub(c.first.load(Relaxed))?;
-    let rip = c.by_record.get(record as usize)?.load(Relaxed);
-    (rip != 0).then_some(rip as usize)
+    let r = record_of(handle, start).checked_sub(c.first.load(Relaxed)).map(|r| r as usize).filter(|&r| r < RECORDS)?;
+    let tag = c.by_tag[r].load(Relaxed);
+    if tag != 0 {
+        return Some((tag as usize, c.tag_via[r].each_ref().map(|v| v.load(Relaxed) as usize)));
+    }
+    let rip = c.by_record[r].load(Relaxed);
+    (rip != 0).then_some((rip as usize, [0; 2]))
 }
+
+/// Our own writes into title memory (read-backs of what the card wrote,
+/// the title's buffer copies done on the CPU, landings of shader writes):
+/// the slots of the marked heap they touched are marked, as the title's own
+/// table copies' are. The catcher found the runtime's `memcpy` storing the
+/// first word of missed records (run afca6c3: 21 of the 23 it saw); the
+/// title's `memcpy` and `memmove` are ours and mark the view records they
+/// copy, so these were copies of the layer's own.
+pub(crate) fn ours_wrote(at: usize, len: usize) {
+    if MARKS.len.load(Relaxed) == 0 {
+        return;
+    }
+    let marked = mark_range(at as u64, len as u64);
+    if marked > 0 {
+        OURS[0].fetch_add(1, Relaxed);
+        OURS[1].fetch_add(marked, Relaxed);
+    }
+}
+
+/// Since the last line: our own writes into the heap ([`ours_wrote`]), and
+/// the slots they marked.
+static OURS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// For a test of the fault handler (`crate::watch`): `f` with the marked
 /// heap at `[start, start + len)` and its first block caught; then as before.
@@ -663,7 +710,7 @@ pub(crate) fn with_caught_heap<R>(start: u64, len: u64, f: impl FnOnce() -> R) -
 /// [`own_writer`], for that test.
 #[cfg(test)]
 pub(crate) fn own_writer_for_test(handle: u64) -> Option<usize> {
-    own_writer(handle)
+    own_writer(handle).map(|(rip, _)| rip)
 }
 
 /// An instruction that wrote a record itself: the title's offset, or the
@@ -918,6 +965,7 @@ pub(crate) fn line(frames: f64) {
     let [pages, missed, other, pending, check_ns, tabled] = [0, 1, 2, 3, 4, 5].map(|i| CHECKED[i].swap(0, Relaxed));
     let copies = [0, 1].map(|i| COPIES[i].swap(0, Relaxed));
     let title_copies = [0, 1].map(|i| TITLE_COPIES[i].swap(0, Relaxed));
+    let ours_wrote = [0, 1].map(|i| OURS[i].swap(0, Relaxed));
     ALL[0].fetch_add(taken, Relaxed);
     ALL[1].fetch_add(ours, Relaxed);
     ALL[2].fetch_add(pages, Relaxed);
@@ -933,7 +981,7 @@ pub(crate) fn line(frames: f64) {
     };
     tracing::info!(
         "renderer port 2 (VICTORY_PORT_DESCRIPTORS=1) per frame: {:.0} slots told (of them {:.0} marked by our calls, the rest by the title's {} patched stores) in {:.1} takings, {:.3} ms taking; \
-         of the title's memcpy/memmove calls into the heap {:.0}, {:.0} records they marked; its own memcpy's table copies {:.0}, {:.0} slots they marked; fallback: {:.1} pages looked at whole, {:.2} view records no store told of ({:.2} of them of draws' tables), {:.0} other records changed, {:.1} told and not taken yet, {:.2} ms (a budget of {} pages, VICTORY_PORT_DESCRIPTORS_CHECK_MS), {} written pages left for later looks; \
+         of the title's memcpy/memmove calls into the heap {:.0}, {:.0} records they marked; its own memcpy's table copies {:.0}, {:.0} slots they marked; our own writes into it (read-backs, copies on the CPU, landings) {:.0}, {:.0} slots they marked; fallback: {:.1} pages looked at whole, {:.2} view records no store told of ({:.2} of them of draws' tables), {:.0} other records changed, {:.1} told and not taken yet, {:.2} ms (a budget of {} pages, VICTORY_PORT_DESCRIPTORS_CHECK_MS), {} written pages left for later looks; \
          since the start: {} slots told ({} by our calls), {} pages looked at, {} view records missed; their writers: {}",
         taken as f64 / frames,
         ours as f64 / frames,
@@ -944,6 +992,8 @@ pub(crate) fn line(frames: f64) {
         copies[1] as f64 / frames,
         title_copies[0] as f64 / frames,
         title_copies[1] as f64 / frames,
+        ours_wrote[0] as f64 / frames,
+        ours_wrote[1] as f64 / frames,
         pages as f64 / frames,
         missed as f64 / frames,
         tabled as f64 / frames,
@@ -995,18 +1045,25 @@ mod tests {
         arm_now(record, 100);
         assert!(catching((start + 3 * P + 64) as usize) && !catching((start + 4 * P) as usize));
         assert_eq!(own_writer(record), None);
-        caught((record + 8) as usize, 8, 0x1234);
-        assert_eq!(own_writer(record), Some(0x1234));
-        // Over the end of record 5 into record 6.
-        caught((record + 24) as usize, 16, 0x5678);
-        assert_eq!((own_writer(record), own_writer(record + 32)), (Some(0x5678), Some(0x5678)));
-        caught_not_done((record + 64) as usize, 0x9abc);
-        assert_eq!(own_writer(record + 64), Some(0x9abc));
+        let rip = |h: u64| own_writer(h).map(|(rip, _)| rip);
+        caught((record + 8) as usize, 8, 0x1234, [0; 2]);
+        assert_eq!(rip(record), Some(0x1234));
+        // Over the end of record 5 into record 6: its tag, with the callers.
+        caught((record + 24) as usize, 16, 0x5678, [0xaa, 0xbb]);
+        assert_eq!(own_writer(record + 32), Some((0x5678, [0xaa, 0xbb])));
+        // Record 5's tag writer stays the one that wrote its first word: none
+        // yet, so the last store into it.
+        assert_eq!(rip(record), Some(0x5678));
+        caught(record as usize, 4, 0x4444, [0xcc, 0]);
+        caught((record + 16) as usize, 8, 0x7777, [0; 2]);
+        assert_eq!(own_writer(record), Some((0x4444, [0xcc, 0])), "the tag's writer, not the last store");
+        caught_not_done((record + 64) as usize, 0x9abc, [0; 2]);
+        assert_eq!(rip(record + 64), Some(0x9abc));
         // Too soon for another block.
         arm_now(start + 9 * P, 101);
         assert!(!catching((start + 9 * P) as usize));
         for _ in 0..CATCH_STORES {
-            caught((record + 96) as usize, 4, 1);
+            caught((record + 96) as usize, 4, 1, [0; 2]);
         }
         assert!(!catching(record as usize), "a block past its share opens as any other");
         let_go_caught(100 + CATCH_FRAMES);
@@ -1077,6 +1134,13 @@ mod tests {
         assert_eq!(mark_range(start + 32 * 999, 4096), 1); // slot 999, the last
         assert_eq!(mark_range(start + 32 * 20, 0), 0);
         assert_eq!(take(start).unwrap(), [(0, 1), (10, 3), (999, 1)]);
+        // Our own writes (a read-back's rows, a copy done on the CPU) mark
+        // the slots they touch, and are counted.
+        let before = OURS[1].load(Relaxed);
+        ours_wrote((start + 32 * 40 + 8) as usize, 48);
+        ours_wrote((start - 4096) as usize, 64);
+        assert_eq!(take(start).unwrap(), [(40, 2)]);
+        assert_eq!(OURS[1].load(Relaxed) - before, 2);
         let_go(start);
         assert_eq!(mark_range(start, 32), 0);
     }

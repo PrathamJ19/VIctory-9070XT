@@ -3812,7 +3812,8 @@ pub(crate) fn install() {
             if crate::titlewrite::store_caught(unsafe { &mut *context }, at, crate::port_descriptors::caught) {
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
-            crate::port_descriptors::caught_not_done(at, r.ExceptionAddress as usize);
+            // SAFETY: as above.
+            crate::port_descriptors::caught_not_done(at, r.ExceptionAddress as usize, crate::titlewrite::callers(unsafe { &*context }));
         }
         if ours.is_none()
             && PROTECTED.any(block, block + 1)

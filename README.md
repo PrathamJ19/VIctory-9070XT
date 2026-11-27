@@ -241,8 +241,13 @@ fork's `UP_QUEUE`, `SUBMIT_FRAMES=2`, `SUBMIT_DEPTH=128` and `PLACED_ORDER`.
   instead of 3 ms, so it costs a look at its bytes at refreshes, not a fault
   and two protection changes every frame (708 faults and 1,755 blocks made
   read-only a frame in run f048390).
-- **Windows of a stretch** (`VICTORY_WINDOW_RUNS`, on with renderer port 1;
-  `0` turns it off): 5,502 windows a run were refused in place because
+- **Windows of a stretch** (`VICTORY_WINDOW_RUNS=1`, with renderer port 1;
+  off by default since run afca6c3: such stretches lie in the page pool the
+  title remaps as it streams, and a window in place keeps showing the old
+  pages until it and the slots that show it are made again, where a copy's
+  refresh reads the new ones; that run had black roads and props while
+  driving and trees in one flat colour, and gained no frame time): 5,502
+  windows a run were refused in place because
   their 4 MiB cell was not one stretch of a section (pages unmapped, or
   shown from elsewhere) and were copied whole. An ask with a length that
   lies in one stretch of such a cell now gets a window of that stretch, cut
@@ -301,7 +306,14 @@ fork's `UP_QUEUE`, `SUBMIT_FRAMES=2`, `SUBMIT_DEPTH=128` and `PLACED_ORDER`.
   instruction, record by record, up to 2,048 stores a block. The fallback's
   next look at the block names the store that wrote each missed record
   ("the store that wrote a missed view record, caught"), and a line of its
-  own gives the instructions by count: the ones to hook.
+  own gives the instructions by count: the ones to hook. It notes the store
+  that wrote each record's first word (its tag) and, for a copy routine, the
+  two frames that called it. Run afca6c3 caught 23 missed records, 21 of
+  them stored by the runtime's `memcpy` (the head store at its end); the
+  title's own `memcpy` and `memmove` are ours and mark view records, so the
+  layer's own writes into the heap (read-backs of what the card wrote, the
+  title's buffer copies done on the CPU, landings, the kernel's writes) now
+  mark the slots they touch (`port_descriptors::ours_wrote`).
 - **Copies made aside** (`VICTORY_MAKE_ASIDE=1`, `shadow.rs`): timelines of a
   session showed the list threads waiting 20-40 ms at a time for the copy
   map's lock while one thread made a copy or opened title memory in place

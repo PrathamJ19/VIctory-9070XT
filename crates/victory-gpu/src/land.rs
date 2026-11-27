@@ -649,6 +649,9 @@ unsafe fn piece_at(
         dwords += done.dwords;
         missing += u64::from(!done.there);
         if done.new > 0 {
+            // Renderer port #2: records the card wrote into the heap's
+            // memory, told of.
+            crate::port_descriptors::ours_wrote(title + from, n);
             new_pages += 1;
             if beside.is_some() {
                 let page = (title + from) / PAGE;

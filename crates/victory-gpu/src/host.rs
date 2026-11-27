@@ -4156,6 +4156,11 @@ fn read_backs(list: &HostList) {
                 for line in 0..*rows {
                     std::ptr::copy_nonoverlapping(from.add(line * row.next_multiple_of(256)), (*at as *mut u8).add(line * pitch), *row);
                 }
+                // Renderer port #2: descriptor records the card wrote, in the
+                // heap's memory, are told of as the title's own copies are.
+                if *rows > 0 {
+                    crate::port_descriptors::ours_wrote(*at, (*rows - 1) * *pitch + *row);
+                }
                 // The walls trace: what the title is handed (one row of at
                 // most 24 values: its 5x1 and 1x1 float targets).
                 if walls_trace() && *rows == 1 && *row <= 96 {
@@ -7737,6 +7742,8 @@ impl HostList {
                         crate::port_journal::prep_wrote();
                     }
                     copy_mapped(dst as *mut u8, src as *const u8, len, true);
+                    // Renderer port #2: into the heap's records, told of.
+                    crate::port_descriptors::ours_wrote(dst, len);
                     // With the submission's one asking: the journal learns it.
                     crate::watch::wrote(dst, len);
                     // What the card holds there may be another value although
@@ -7776,6 +7783,9 @@ impl HostList {
                     }
                     if let Some(bytes) = p.prepare(free) {
                         batch.placed.push((p.shadow.clone(), p.dst, bytes));
+                    }
+                    if free {
+                        crate::port_descriptors::ours_wrote(p.dst, p.len);
                     }
                     (started, p.len)
                 }
@@ -9045,7 +9055,9 @@ pub(crate) fn write_title_once(dst: *mut u8, src: *const u8, len: usize) -> bool
     // SAFETY: the kernel checks both ranges and fails the call, without a
     // fault, if a page of either is not there or the destination's is not
     // writable; `src` is ours, `len` bytes.
-    unsafe { ReadProcessMemory(GetCurrentProcess(), src.cast(), dst.cast(), len, &mut done) != 0 && done == len }
+    let written = unsafe { ReadProcessMemory(GetCurrentProcess(), src.cast(), dst.cast(), len, &mut done) != 0 && done == len };
+    crate::port_descriptors::ours_wrote(dst as usize, len);
+    written
 }
 
 

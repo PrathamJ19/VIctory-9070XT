@@ -6045,7 +6045,7 @@ fn loose_key(map: &BTreeMap<(u64, u64), Arc<Shadow>>, address: u64, end: u64, ce
     }
 }
 
-/// `VICTORY_WINDOW_RUNS` (on with renderer port #1; `0` turns it off): an
+/// `VICTORY_WINDOW_RUNS=1` (with renderer port #1; off by default): an
 /// ask with a length whose window is not one stretch of a section (some of
 /// its 64 KiB pages unmapped, or shown from elsewhere: 5,502 windows a run
 /// were refused in place so, run f048390, and copied whole, 4 MiB each)
@@ -6059,9 +6059,18 @@ fn loose_key(map: &BTreeMap<(u64, u64), Arc<Shadow>>, address: u64, end: u64, ce
 /// cell's copy at once, as title memory can already be in a buffer and a
 /// window: each is brought up to date from the title's bytes when a list
 /// shows it.
+///
+/// Why off: such stretches lie in the page pool the title remaps as it
+/// streams. A window in place shows the pages of our view of the section,
+/// which a remap leaves where they were: until the window is let go and the
+/// slots that show it are made again (the heap pass comes round every 16
+/// frames) shaders read the old pages, where a copy's refresh reads the new
+/// ones. Run afca6c3 (173 such windows) had black roads and props while
+/// driving and trees in one flat colour, and no frame time gained against
+/// the run before (91.7 ms against 92.5).
 fn runs() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::port::on() && std::env::var_os("VICTORY_WINDOW_RUNS").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| crate::port::on() && std::env::var_os("VICTORY_WINDOW_RUNS").is_some_and(|v| v == "1"))
 }
 
 /// The window ([`runs`]) of an ask `[address, end)` with a length whose
