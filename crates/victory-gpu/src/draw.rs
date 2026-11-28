@@ -1022,30 +1022,32 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         }
     }
     let heap = Shared(heap);
-    // What a slot of the title's shows: its copy and range, and whether it is
-    // an unordered view.
-    let look = |index: u32| {
+    // What a slot of the title's shows, worked out in three steps so that no
+    // lock of the host copies' is taken once per slot: what the slot's view
+    // asks of them, and whether it is an unordered view (on several
+    // threads); then each copy those asks name, found once (the title writes
+    // 25,000-55,000 new buffer views a frame into a few thousand buffers, and
+    // the pass beside the recording took up to 37 ms at nine tenths: run
+    // 2026-11-28 11:50); then each slot's copy and range from those answers,
+    // which nobody changes any more (`buffer_copy`: the copy the slot shows,
+    // not the one the view's range alone would find).
+    // `VICTORY_HEAP_FIND_ONCE=0`: each slot asks for itself, as before.
+    let ask = |index: u32| {
         // A draw's table's: the draw brings what it reads up to date.
         if host.copied_tabled(index, frame) {
             return None;
         }
         let view = host.mirror(index, heap.handle(index)?, true)?;
-        // The copy the slot shows (`buffer_copy`), not the one the
-        // view's range alone would find.
-        let (shadow, address, len) = crate::descriptor::host::buffer_copy(&view)?;
-        #[cfg(feature = "diagnostics")]
-        if host.shows(index, &shadow.buffer) == Some(false) {
-            HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
-        }
+        let ask = crate::descriptor::host::buffer_ask(&view)?;
         let written = crate::picked::on() && view_kind(&view) == Some(ResourceType::Uav);
-        Some(((shadow, address, address + len), written))
+        Some((ask, written))
     };
     // Some slots at a time, on several threads.
     const AT_A_TIME: usize = 256;
     let parts: Vec<&[u32]> = slots.chunks(AT_A_TIME).collect();
-    let found: Vec<std::sync::OnceLock<Vec<_>>> = parts.iter().map(|_| Default::default()).collect();
+    let asked: Vec<std::sync::OnceLock<Vec<_>>> = parts.iter().map(|_| Default::default()).collect();
     crate::land::each_view(false, parts.len(), &|n| {
-        let looked: Vec<_> = parts[n].iter().map(|&index| (index, look(index))).collect();
+        let looked: Vec<_> = parts[n].iter().map(|&index| (index, ask(index))).collect();
         // (After each piece while the device lives: a cheap query.)
         if alive
             && let Some(why) = crate::descriptor::host::device_removed()
@@ -1059,7 +1061,32 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
             tracing::error!(why, "the host device went while buffer views of the heap were made; perhaps one of: {last:#?}");
             crate::host::log_removal_context();
         }
-        let _ = found[n].set(looked);
+        let _ = asked[n].set(looked);
+    });
+    let asked: Vec<Vec<(u32, Option<(crate::descriptor::host::BufferAsk, bool)>)>> =
+        asked.into_iter().map(|part| part.into_inner().unwrap_or_default()).collect();
+    let answers = if find_once() { heap_buffer_answers(&asked) } else { Default::default() };
+    let find = |address: u64, len: u64| match answers.get(&(address, len)) {
+        Some(found) => found.clone(),
+        None => crate::shadow::find(address, len),
+    };
+    let found: Vec<std::sync::OnceLock<Vec<_>>> = asked.iter().map(|_| Default::default()).collect();
+    crate::land::each_view(false, asked.len(), &|n| {
+        let shows: Vec<_> = asked[n]
+            .iter()
+            .map(|&(index, ask)| {
+                let shows = ask.and_then(|(ask, written)| {
+                    let (shadow, address, len) = ask.copy(&find)?;
+                    #[cfg(feature = "diagnostics")]
+                    if host.shows(index, &shadow.buffer) == Some(false) {
+                        HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Some(((shadow, address, address + len), written))
+                });
+                (index, shows)
+            })
+            .collect();
+        let _ = found[n].set(shows);
     });
     for (index, shows) in found.into_iter().filter_map(std::sync::OnceLock::into_inner).flatten() {
         let range = shows.map(|(range, written)| {
@@ -1129,6 +1156,7 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         tracing::info!(
             slots = slots.len(),
             views,
+            asked_once = answers.len(),
             copies = spans.len(),
             mb = bytes >> 20,
             ms = started.elapsed().as_millis(),
@@ -1136,6 +1164,34 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         );
     }
     found
+}
+
+/// Whether the pass over the heap's buffer views finds each host copy its
+/// slots' views name once ([`heap_buffer_answers`]; `VICTORY_HEAP_FIND_ONCE=0`:
+/// each slot asks for itself, as before).
+fn find_once() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_FIND_ONCE").is_none_or(|v| v != "0"))
+}
+
+/// The host copies the asks of a pass over the heap's buffer views name
+/// first ([`crate::descriptor::host::BufferAsk::first`]), each asked of
+/// [`crate::shadow::find`] once, a few at a time on several threads: by
+/// the range asked.
+fn heap_buffer_answers(
+    asked: &[Vec<(u32, Option<(crate::descriptor::host::BufferAsk, bool)>)>],
+) -> std::collections::HashMap<(u64, u64), Option<std::sync::Arc<crate::shadow::Shadow>>> {
+    let mut firsts: Vec<(u64, u64)> =
+        asked.iter().flatten().filter_map(|(_, ask)| ask.as_ref().map(|(ask, _)| ask.first())).collect();
+    firsts.sort_unstable();
+    firsts.dedup();
+    const AT_A_TIME: usize = 64;
+    let pieces: Vec<&[(u64, u64)]> = firsts.chunks(AT_A_TIME).collect();
+    let found: Vec<std::sync::OnceLock<Vec<_>>> = pieces.iter().map(|_| Default::default()).collect();
+    crate::land::each_view(false, pieces.len(), &|n| {
+        let _ = found[n].set(pieces[n].iter().map(|&(at, len)| ((at, len), crate::shadow::find(at, len))).collect());
+    });
+    found.into_iter().filter_map(std::sync::OnceLock::into_inner).flatten().collect()
 }
 
 impl State {
