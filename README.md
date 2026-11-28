@@ -258,6 +258,18 @@ fork's `UP_QUEUE`, `SUBMIT_FRAMES=2`, `SUBMIT_DEPTH=128` and `PLACED_ORDER`.
   over, 5 s beyond). At 90 % with the letting go starting at 88 %, run
   0fdf401 (budget 12.6 GB) refused textures 1,130 times and let 116,965 go
   with 1.3 GB of the budget never used.
+- **The title's small buffer copies stop cutting up submissions** (run
+  02:21: the submitting thread 47.7 ms a frame, 13 of it in refreshes over
+  ~40 flushes; some 1,000 copies of ~350 bytes a frame done on the CPU):
+  `VICTORY_TARGETED_FLUSH` (on; `0` off) flushes before such a copy only the
+  pending refreshes over the memory it writes, and keeps what was brought
+  up to date ahead elsewhere; `VICTORY_JOIN_COPIES_CPU` (on; `0` off) lets a
+  part with such copies be prepared together with the parts before it
+  (`VICTORY_JOIN_PARTS`) when nothing they write is memory those parts give
+  their shaders (ranges they refresh or write, memory in place) and nothing
+  those parts write meets them, where 23 of 38 parts a frame were prepared
+  alone, each asking the write watch, waiting for the heaps' records and
+  sending on its own.
 - **The submitting thread's own workers** (`VICTORY_SUBMIT_THREADS=<n>`, 4
   by default; 0 shares the others): its refreshes went into the one queue
   of kept threads behind the list threads' texture refreshes and other

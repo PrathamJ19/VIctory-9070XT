@@ -3374,10 +3374,31 @@ fn joins_asked() -> (usize, usize) {
 /// those give their shaders, write back or write when they are done, and it
 /// changes no title memory that they read ([`Step::Copy`], [`Step::Run`]).
 pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&HostList]) -> bool {
-    if next.iter().any(|l| l.deferred().copies.iter().any(|s| matches!(s, Step::Copy(..) | Step::Run(_)))) {
+    if next.iter().any(|l| l.deferred().copies.iter().any(|s| matches!(s, Step::Run(_)))) {
+        return false;
+    }
+    // The title's buffer copies done on the CPU ([`join_cpu_copies`]): where
+    // they write.
+    let copied: Vec<(usize, usize)> = next
+        .iter()
+        .flat_map(|l| {
+            l.deferred()
+                .copies
+                .iter()
+                .filter_map(|s| match *s {
+                    Step::Copy(dst, _, len) => Some((dst, dst + len)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    if !copied.is_empty() && !join_cpu_copies() {
         return false;
     }
     let ahead: Vec<&HostList> = ahead.collect();
+    if !copied.is_empty() && copies_meet_reads(&ahead, &copied) {
+        return false;
+    }
     let mut written: Vec<(usize, usize)> = declared_writes(&ahead).into_iter().flat_map(|(_, ranges)| ranges).collect();
     for list in &ahead {
         let deferred = list.deferred();
@@ -3387,6 +3408,44 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
     let mut joined = Vec::new();
     join_ranges(&mut joined, written);
     blocked_by(&joined, next, false).is_none()
+}
+
+/// Whether a part whose title buffer copies are done on the CPU may be
+/// prepared together with the parts before it (`VICTORY_JOIN_COPIES_CPU=0`:
+/// never, as before). Some 1,000 such copies a frame kept 23 of 38 parts a
+/// frame from being joined (run 02:21), each part then asking the write
+/// watch, waiting for the heaps' records and sending on its own. A copy may
+/// join when what it writes is nothing the parts ahead read
+/// ([`copies_meet_reads`]); what they write it may not meet either
+/// ([`blocked_by`], as for any step).
+fn join_cpu_copies() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_JOIN_COPIES_CPU").is_none_or(|v| v != "0"))
+}
+
+/// Whether one of `copied` (title memory a later part's copies write on the
+/// CPU) is memory the parts `ahead` give their shaders: a range they refresh
+/// or their shaders write, or memory in place, which the card reads where
+/// the title has it with no step to tell of it. Joined, their shaders would
+/// run after the copy (and after the later part's refreshes over it).
+fn copies_meet_reads(ahead: &[&HostList], copied: &[(usize, usize)]) -> bool {
+    let mut read: Vec<(usize, usize)> = Vec::new();
+    join_ranges(
+        &mut read,
+        ahead.iter().flat_map(|l| {
+            l.deferred()
+                .copies
+                .iter()
+                .filter_map(|s| match *s {
+                    Step::Refresh(_, at, len) | Step::GpuWrite(_, at, len) => Some((at, at + len)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        }),
+    );
+    copied.iter().any(|&(from, to)| {
+        touches(&read, from, to) || crate::port::in_place_at(from, to - from) || crate::shadow::placed_over(from as u64, (to - from) as u64)
+    })
 }
 
 /// Whether a bottom-of-pipe write of `list` meets `wait`.
@@ -7742,7 +7801,7 @@ impl HostList {
                     if !batch.due.is_empty() {
                         batch.refresh_textures();
                     }
-                    batch.title_written();
+                    batch.title_written_at(dst, len);
                     crate::port::copied(dst, src, len);
                     // Renderer port #7: into a heap's records, the rounds
                     // asked earlier did not see it.
@@ -7787,7 +7846,7 @@ impl HostList {
                         if !batch.due.is_empty() {
                             batch.refresh_textures();
                         }
-                        batch.title_written();
+                        batch.title_written_at(p.dst, p.len);
                     }
                     if let Some(bytes) = p.prepare(free) {
                         batch.placed.push((p.shadow.clone(), p.dst, bytes));
@@ -8113,6 +8172,28 @@ struct Batch {
     /// `ahead` holds everything the submission refreshes
     /// ([`Batch::refresh_front`]).
     front: bool,
+}
+
+/// Whether a title buffer copy done on the CPU flushes only the pending
+/// refreshes over the memory it writes (`VICTORY_TARGETED_FLUSH=0`: all of
+/// them, as before). Some 1,000 such copies a frame of ~350 bytes each cut
+/// a submission's refreshes into ~40 flushes, each a round trip to the
+/// worker threads (run 02:21: 13 ms a frame of the submitting thread's 47.7
+/// in refreshes). A refresh of memory the copy does not write reads the
+/// same bytes before it as after it, so it waits for the next flush.
+fn targeted_flushes() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TARGETED_FLUSH").is_none_or(|v| v != "0"))
+}
+
+/// Since the start: title writes before which no refresh had to be done
+/// ([`Batch::title_written_at`]).
+#[cfg(feature = "diagnostics")]
+static FLUSHES_LEFT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `items` as those `meets` says (first) and the others, each in order.
+fn split_meeting<T>(items: Vec<T>, meets: impl Fn(&T) -> bool) -> (Vec<T>, Vec<T>) {
+    items.into_iter().partition(|item| meets(item))
 }
 
 /// Whether the copies that a submission's shaders write are brought up to
@@ -8576,6 +8657,34 @@ impl Batch {
         self.flush();
         self.ahead.clear();
         self.textures.clear();
+    }
+
+    /// Before a step that writes title memory `[at, at + len)` and nothing
+    /// else (a title buffer copy done on the CPU): only the pending
+    /// refreshes over that memory are done first, and only what was brought
+    /// up to date ahead over it is to be again ([`targeted_flushes`]). The
+    /// textures as [`Batch::title_written`] does (their set holds no ranges).
+    fn title_written_at(&mut self, at: usize, len: usize) {
+        if !targeted_flushes() {
+            self.title_written();
+            return;
+        }
+        let end = at.saturating_add(len.max(1));
+        let meets = |from: usize, to: usize| from < end && at < to;
+        self.refresh_textures();
+        self.textures.clear();
+        self.ahead.retain(|_, &mut (from, to)| !meets(from, to));
+        let (now, later) = split_meeting(std::mem::take(&mut self.refreshes), |r| meets(r.1, r.2));
+        self.refreshes = now;
+        if self.refreshes.is_empty() {
+            #[cfg(feature = "diagnostics")]
+            FLUSHES_LEFT.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.index.clear();
+            self.flush();
+        }
+        self.refreshes = later;
+        self.index = self.refreshes.iter().enumerate().map(|(i, r)| (std::sync::Arc::as_ptr(&r.0) as usize, i)).collect();
     }
 
     /// Before the steps of `runs` ([`refresh_front`]), a new part of the
@@ -11511,6 +11620,28 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert!(!batch.texture_due(&a));
         assert!(!batch.texture_due(&a.clone()));
         assert!(!batch.texture_due(&b));
+    }
+
+    /// A title write over a range is a flush of the refreshes over it alone,
+    /// and what was brought up to date ahead elsewhere stays so.
+    #[test]
+    fn a_title_write_flushes_only_what_it_writes_over() {
+        let pending = vec![(1, 0x1000, 0x2000), (2, 0x3000, 0x4000), (3, 0x1800, 0x5000)];
+        let meets = |r: &(i32, usize, usize)| r.1 < 0x3100 && 0x3000 < r.2;
+        let (now, later) = super::split_meeting(pending, meets);
+        assert_eq!(now, [(2, 0x3000, 0x4000), (3, 0x1800, 0x5000)]);
+        assert_eq!(later, [(1, 0x1000, 0x2000)]);
+        let mut batch = Batch::default();
+        batch.ahead.insert(1, (0x1000, 0x2000));
+        batch.ahead.insert(2, (0x2f00, 0x3080));
+        let a = Arc::new(1u32);
+        assert!(batch.texture_due(&a));
+        batch.title_written_at(0x3000, 0x100);
+        let mut kept: Vec<usize> = batch.ahead.keys().copied().collect();
+        kept.sort_unstable();
+        assert_eq!(kept, [1], "the range written over is to be brought up to date again");
+        assert!(batch.refreshes.is_empty() && batch.index.is_empty());
+        assert!(batch.texture_due(&a), "textures are checked again, as after any title write");
     }
 
     #[test]
