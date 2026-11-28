@@ -574,6 +574,53 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
     })
 }
 
+/// The kind of an FSPX entry that holds the pipeline's metadata (a hash);
+/// not read by [`fspx_program`].
+const FSPX_PIPELINE: u32 = 1;
+
+/// The FSPX data ([`fspx_program`]'s layout) of a compute pipeline whose
+/// pieces the title hands over one by one: the console's
+/// `DeserializeComputePipelineStateX` (device method 0x218) takes the
+/// pipeline's register packet (0x1c bytes, kind 0), its metadata (kind 1),
+/// and the compute shader's GFX10 code (kind 6) and metadata (kind 7),
+/// each a pointer and a size, as FSPX's entries hold them. Each piece is
+/// placed after the entry table on 16 bytes, in that order.
+pub fn fspx_part(packet: &[u8], pipeline: &[u8], code: &[u8], program: &[u8]) -> Vec<u8> {
+    let pieces = [(FSPX_PACKET, packet), (FSPX_PIPELINE, pipeline), (FSPX_CODE, code), (FSPX_METADATA, program)];
+    let table = FSPX_HEADER + 16 * pieces.len();
+    let mut places = Vec::with_capacity(pieces.len());
+    let mut at = table.next_multiple_of(16);
+    for (_, piece) in &pieces {
+        places.push(at);
+        at = (at + piece.len()).next_multiple_of(16);
+    }
+    let mut out = vec![0u8; at];
+    out[0..4].copy_from_slice(b"FSPX");
+    out[4..8].copy_from_slice(&FSPX_VERSION.to_le_bytes());
+    out[8..12].copy_from_slice(&(pieces.len() as u32).to_le_bytes());
+    out[12..16].copy_from_slice(&(at as u32).to_le_bytes());
+    for (i, ((kind, piece), &place)) in pieces.iter().zip(&places).enumerate() {
+        let entry = FSPX_HEADER + 16 * i;
+        out[entry..entry + 4].copy_from_slice(&kind.to_le_bytes());
+        out[entry + 4..entry + 8].copy_from_slice(&(place as u32).to_le_bytes());
+        out[entry + 8..entry + 12].copy_from_slice(&(piece.len() as u32).to_le_bytes());
+        out[place..place + piece.len()].copy_from_slice(piece);
+    }
+    out
+}
+
+/// Whether `program` (an FSPX program metadata blob, kind 7) is one whose
+/// layout [`fspx_program`] knows, for GFX10 code of `code_bytes`: its tag
+/// (0x403), its stated size, and its code dwords agree.
+pub fn fspx_metadata_fits(program: &[u8], code_bytes: usize) -> bool {
+    const TAG: u32 = 0x403;
+    program.len() >= FSPX_RECORDS
+        && (program.len() - FSPX_RECORDS).is_multiple_of(FSPX_RECORD)
+        && u32_at(program, 0).ok() == Some(TAG)
+        && u32_at(program, 4).ok().map(|n| n as usize + 0x14) == Some(program.len())
+        && u32_at(program, 8).ok().map(|n| n as usize * 4) == Some(code_bytes)
+}
+
 fn u16_at(data: &[u8], at: usize) -> Result<u16, ShaderError> {
     data.get(at..at + 2)
         .map(|b| u16::from_le_bytes([b[0], b[1]]))
@@ -870,6 +917,47 @@ fn bytes(data: &[u8], offset: u64, len: u64) -> Option<&[u8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A compute pipeline handed over in pieces (`DeserializeComputePipelineStateX`)
+    /// put together as FSPX reads as the program its pieces describe: the
+    /// thread-group size, wave size and registers from the packet, the code,
+    /// and the resource the metadata names; metadata of other code is told.
+    #[test]
+    fn a_compute_pipeline_in_pieces_reads_as_fspx() {
+        let mut packet = [0u8; 0x1c];
+        for (i, n) in [64u16, 2, 1].iter().enumerate() {
+            packet[PACKET_THREADS + 2 * i..][..2].copy_from_slice(&n.to_le_bytes());
+        }
+        packet[PACKET_FLAGS..][..2].copy_from_slice(&PACKET_WAVE32.to_le_bytes());
+        packet[PACKET_RSRC1..][..4].copy_from_slice(&3u32.to_le_bytes()); // 4 granules
+        packet[PACKET_RSRC2..][..4].copy_from_slice(&0x1234u32.to_le_bytes());
+        let code = [0xbf81_0000u32, 0, 0, 0].map(u32::to_le_bytes).concat();
+        let size = FSPX_RECORDS + 2 * FSPX_RECORD;
+        let mut program = vec![0u8; size];
+        program[0..4].copy_from_slice(&0x403u32.to_le_bytes());
+        program[4..8].copy_from_slice(&((size - 0x14) as u32).to_le_bytes());
+        program[8..12].copy_from_slice(&((code.len() / 4) as u32).to_le_bytes());
+        let used = &mut program[FSPX_RECORDS..FSPX_RECORDS + FSPX_RECORD];
+        used[0] = 0x41;
+        used[4] = 0; // a shader resource
+        used[5] = 3; // in a table
+        used[12..16].copy_from_slice(&5u32.to_le_bytes()); // t5
+        used[20] = 8;
+        used[21] = 2;
+        used[22] = 1;
+        program[FSPX_RECORDS + FSPX_RECORD] = 0x43;
+        assert!(fspx_metadata_fits(&program, code.len()));
+        assert!(!fspx_metadata_fits(&program, code.len() + 4), "metadata of other code");
+        let part = fspx_part(&packet, &[7; 0x14], &code, &program);
+        let p = fspx_program(&part).expect("FSPX");
+        assert_eq!((p.stage, p.wave64, p.vgprs), (HwStage::Cs, false, 32));
+        assert_eq!(p.code, code);
+        let StageIo::Cs(cs) = &p.io else { panic!("a compute stage") };
+        assert_eq!((cs.threads, cs.rsrc2), ([64, 2, 1], 0x1234));
+        assert_eq!(p.used.len(), 1);
+        assert_eq!((p.used[0].kind, p.used[0].root, p.used[0].lower_bound), (ResourceType::Srv, RootType::Table, 5));
+        assert_eq!((p.layout.len(), p.layout[0].slot, p.layout[0].user_data), (1, 1, 2));
+    }
 
     const VS_CODE: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
     const PS_CODE: [u8; 4] = [9, 10, 11, 12];
