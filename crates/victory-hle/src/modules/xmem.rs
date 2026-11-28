@@ -1052,15 +1052,25 @@ enum Call {
     Commit = 13,
 }
 
-/// Runs `f`, a system call, and counts it while the streaming log is on.
+/// Runs `f`, a system call, and counts it while the streaming log is on;
+/// and, on a thread inside one of the title's mapping calls, as its time in
+/// Windows' calls ([`MapTimed`]).
 fn counted<T>(call: Call, f: impl FnOnce() -> T) -> T {
-    if !super::dstorage::stream_log::on() {
+    let log = super::dstorage::stream_log::on();
+    let mine = map_split_counts();
+    if !log && !mine {
         return f();
     }
     let started = std::time::Instant::now();
     let done = f();
-    MAPPING[call as usize].fetch_add(1, Ordering::Relaxed);
-    MAPPING[call as usize + 1].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    let ns = started.elapsed().as_nanos() as u64;
+    if log {
+        MAPPING[call as usize].fetch_add(1, Ordering::Relaxed);
+        MAPPING[call as usize + 1].fetch_add(ns, Ordering::Relaxed);
+    }
+    if mine {
+        MAP_SPLIT.with(|s| s.set((s.get().0, s.get().1 + ns, s.get().2)));
+    }
     done
 }
 
@@ -1259,7 +1269,7 @@ pub extern "system" fn XMemMapPhysicalPages(
     let mut costed = Costed::begin(Some(n));
     let _called = victory_gpu::timeline::span("the title's XMemMapPhysicalPages");
     let _busy = Busy::begin();
-    let mut physical = physical();
+    let mut physical = lock_waited(physical);
     if let Some(costed) = &mut costed {
         costed.waited = costed.started.elapsed().as_nanos() as u64;
     }
@@ -1267,13 +1277,13 @@ pub extern "system" fn XMemMapPhysicalPages(
     // maps what stays of them again, and a mapped view is a reservation
     // until it is committed. A read of title memory in place must not fall
     // into that gap (`victory_gpu::title_memory_remapping`).
-    let _changing = victory_gpu::title_memory_remapping();
+    let _changing = lock_waited(victory_gpu::title_memory_remapping);
     unmap(&mut physical, base, n * PAGE);
     let Some(pages) = pages else {
         return address;
     };
     let slices: Vec<Option<Slice>> = {
-        let table = page_table();
+        let table = lock_waited(page_table);
         pages.iter().map(|page| table.pages.get(page).cloned()).collect()
     };
     let mut i = 0;
@@ -1351,9 +1361,9 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let _timed = MapTimed::begin(len / PAGE);
     let _costed = Costed::begin(None);
     let _busy = Busy::begin();
-    let mut physical = physical();
+    let mut physical = lock_waited(physical);
     // As in `XMemMapPhysicalPages`: no read in place meets the gap.
-    let _changing = victory_gpu::title_memory_remapping();
+    let _changing = lock_waited(victory_gpu::title_memory_remapping);
     unmap(&mut physical, to, len);
     for k in (0..len).step_by(PAGE) {
         if from == 0 {
@@ -1392,7 +1402,7 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
     let mut at = 0;
     while at < pages.len() {
         let _busy = Busy::begin();
-        let mut physical = physical();
+        let mut physical = lock_waited(physical);
         let mut ops: Vec<Op> = Vec::new();
         let mut touched = std::collections::HashSet::new();
         for &(to, from) in &pages[at..] {
@@ -1408,7 +1418,7 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
             at += 1;
         }
         let width = wide_now(ops.len());
-        let _changing = victory_gpu::title_memory_remapping();
+        let _changing = lock_waited(victory_gpu::title_memory_remapping);
         ok &= change(&mut physical, ops, width);
     }
     ok
@@ -1423,12 +1433,12 @@ fn scatter(wanted: &[(usize, usize)]) -> bool {
         let _busy = Busy::begin();
         let mut costed = Costed::begin(None);
         let mut ops: Vec<Op> = Vec::new();
-        let mut physical = physical();
+        let mut physical = lock_waited(physical);
         if let Some(costed) = &mut costed {
             costed.waited = costed.started.elapsed().as_nanos() as u64;
         }
         {
-            let table = page_table();
+            let table = lock_waited(page_table);
             let mut touched = std::collections::HashSet::new();
             for &(to, page) in &wanted[at..] {
                 if ops.len() == GROUP || !touched.insert(to) {
@@ -1447,7 +1457,7 @@ fn scatter(wanted: &[(usize, usize)]) -> bool {
             costed.pages = Some(ops.len());
         }
         let width = wide_now(ops.len());
-        let _changing = victory_gpu::title_memory_remapping();
+        let _changing = lock_waited(victory_gpu::title_memory_remapping);
         ok &= change(&mut physical, ops, width);
     }
     ok
@@ -1535,11 +1545,52 @@ fn wide_now(pages: usize) -> usize {
 /// that makes others counts once), their pages, nanoseconds in them, the
 /// longest call's; pages of groups mapped side by side and past the cap; and
 /// when the last line was said, in milliseconds of [`MapTimed`]'s clock.
-static MAP_TIMES: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+/// Then the nanoseconds of those calls spent waiting for the locks, and in
+/// Windows' calls (the rest is our bookkeeping).
+static MAP_TIMES: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 
 thread_local! {
     /// Mapping calls under way on this thread ([`MapTimed`]).
     static MAP_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Of the outermost one: nanoseconds waiting for the locks
+    /// ([`lock_waited`]) and in Windows' calls ([`counted`],
+    /// [`system_calls`]); and whether a span of the latter is being timed
+    /// whole (no call inside it counts again).
+    static MAP_SPLIT: std::cell::Cell<(u64, u64, bool)> = const { std::cell::Cell::new((0, 0, false)) };
+}
+
+/// Whether this thread is inside one of the title's mapping calls, and not
+/// in a span of Windows' calls timed whole.
+fn map_split_counts() -> bool {
+    MAP_DEPTH.with(|d| d.get() > 0) && !MAP_SPLIT.with(|s| s.get().2)
+}
+
+/// Takes a lock (`take`), the time it waited counted as such inside a
+/// mapping call ([`MapTimed`]).
+fn lock_waited<T>(take: impl FnOnce() -> T) -> T {
+    if !map_split_counts() {
+        return take();
+    }
+    let started = std::time::Instant::now();
+    let held = take();
+    let ns = started.elapsed().as_nanos() as u64;
+    MAP_SPLIT.with(|s| s.set((s.get().0 + ns, s.get().1, s.get().2)));
+    held
+}
+
+/// Runs `f`, the system calls of a group side by side (`pool::all`), its
+/// whole time counted as Windows' calls inside a mapping call; the calls in
+/// it are not counted again.
+fn system_calls<T>(f: impl FnOnce() -> T) -> T {
+    if !map_split_counts() {
+        return f();
+    }
+    MAP_SPLIT.with(|s| s.set((s.get().0, s.get().1, true)));
+    let started = std::time::Instant::now();
+    let done = f();
+    let ns = started.elapsed().as_nanos() as u64;
+    MAP_SPLIT.with(|s| s.set((s.get().0, s.get().1 + ns, false)));
+    done
 }
 
 /// Times one of the title's mapping calls while it lives, the outermost
@@ -1558,6 +1609,9 @@ impl MapTimed {
             d.set(d.get() + 1);
             d.get() == 1
         });
+        if outer {
+            MAP_SPLIT.with(|s| s.set((0, 0, false)));
+        }
         MapTimed { started: outer.then(std::time::Instant::now), pages: pages as u64 }
     }
 }
@@ -1570,6 +1624,9 @@ impl Drop for MapTimed {
         };
         static CLOCK: LazyLock<std::time::Instant> = LazyLock::new(std::time::Instant::now);
         let ns = started.elapsed().as_nanos() as u64;
+        let (locks, system, _) = MAP_SPLIT.with(|s| s.replace((0, 0, false)));
+        MAP_TIMES[7].fetch_add(locks, Ordering::Relaxed);
+        MAP_TIMES[8].fetch_add(system, Ordering::Relaxed);
         MAP_TIMES[0].fetch_add(1, Ordering::Relaxed);
         MAP_TIMES[1].fetch_add(self.pages, Ordering::Relaxed);
         MAP_TIMES[2].fetch_add(ns, Ordering::Relaxed);
@@ -1579,17 +1636,22 @@ impl Drop for MapTimed {
         if now < last + 5000 || MAP_TIMES[6].compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err() {
             return;
         }
-        let [calls, pages, ns, longest, wide, spilled] = [0, 1, 2, 3, 4, 5].map(|i| MAP_TIMES[i].swap(0, Ordering::Relaxed));
+        let [calls, pages, ns, longest, wide, spilled, _, locks, system] =
+            [0, 1, 2, 3, 4, 5, 6, 7, 8].map(|i| if i == 6 { 0 } else { MAP_TIMES[i].swap(0, Ordering::Relaxed) });
         let secs = ((now - last) as f64 / 1e3).max(0.001);
+        let ms = |n: u64| n as f64 / 1e6 / secs;
         tracing::info!(
-            "the title's page mappings per second: {:.0} calls, {:.0} pages ({:.0} of them side by side, {:.0} past the frame's cap), {:.0} ms in the calls ({:.0} us a page), the longest call {:.1} ms",
+            "the title's page mappings per second: {:.0} calls, {:.0} pages ({:.0} of them side by side, {:.0} past the frame's cap), {:.0} ms in the calls ({:.0} us a page), the longest call {:.1} ms; of the ms: {:.0} waiting for locks, {:.0} in Windows' mapping calls, {:.0} bookkeeping",
             calls as f64 / secs,
             pages as f64 / secs,
             wide as f64 / secs,
             spilled as f64 / secs,
-            ns as f64 / 1e6 / secs,
+            ms(ns),
             ns as f64 / 1e3 / pages.max(1) as f64,
-            longest as f64 / 1e6
+            longest as f64 / 1e6,
+            ms(locks),
+            ms(system),
+            ms(ns.saturating_sub(locks + system))
         );
     }
 }
@@ -1772,7 +1834,7 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>, width: usize) -> bool {
     for (at, len) in page_runs(unmapping) {
         victory_gpu::title_memory_unmapping(at, len);
     }
-    let done = pool::all(ops, width);
+    let done = system_calls(|| pool::all(ops, width));
     let mut ok = true;
     let mut mapped = Vec::new();
     for (op, done) in done {
@@ -2313,6 +2375,31 @@ mod tests {
         let process = unsafe { GetCurrentProcess() };
         assert_eq!(XMemVirtualQuery(process, address, &mut info), 1);
         info
+    }
+
+    /// Inside one of the title's mapping calls its time is split: lock waits,
+    /// Windows' calls (a group's side-by-side span counted whole, the calls
+    /// in it not again), the rest; outside one nothing is counted.
+    #[test]
+    fn a_mapping_call_s_time_is_split() {
+        let pause = |ms| std::thread::sleep(std::time::Duration::from_millis(ms));
+        lock_waited(|| pause(1));
+        assert_eq!(MAP_SPLIT.with(|s| s.get()), (0, 0, false), "outside a call");
+        let timed = MapTimed::begin(1);
+        lock_waited(|| pause(2));
+        counted(Call::Map, || pause(3));
+        let inner = MapTimed::begin(1);
+        system_calls(|| {
+            assert!(!map_split_counts(), "the span is timed whole");
+            counted(Call::Unmap, || pause(1));
+        });
+        drop(inner);
+        let (locks, system, whole) = MAP_SPLIT.with(|s| s.get());
+        assert!(!whole);
+        assert!(locks >= 2_000_000, "locks {locks}");
+        assert!(system >= 4_000_000, "Windows' calls {system}");
+        drop(timed);
+        assert_eq!(MAP_SPLIT.with(|s| s.get()), (0, 0, false), "taken by the outermost call");
     }
 
     /// The pages a group changes are told of by runs of adjacent ones, in
