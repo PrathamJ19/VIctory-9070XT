@@ -274,7 +274,10 @@ fork's `UP_QUEUE`, `SUBMIT_FRAMES=2`, `SUBMIT_DEPTH=128` and `PLACED_ORDER`.
   addresses (all memory where a page is shown in more views than are
   followed), and a copy joins only when neither end is memory in place or
   pages shown elsewhere, and its destination is nothing the parts before
-  refresh, write with shaders or upload as a texture.
+  refresh, write with shaders or upload as a texture. Textures likewise:
+  before such a copy only those over what it writes are brought up to date
+  or made due again (it made every texture of the submission due again,
+  rechecked by the next list that samples it, ~1,000 times a frame).
 - **The submitting thread's own workers** (`VICTORY_SUBMIT_THREADS=<n>`, 4
   by default; 0 shares the others): its refreshes went into the one queue
   of kept threads behind the list threads' texture refreshes and other

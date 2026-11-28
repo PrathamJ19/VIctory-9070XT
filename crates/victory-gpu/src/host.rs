@@ -7919,7 +7919,7 @@ impl HostList {
                     continue;
                 }
                 Step::Texture(upload) => {
-                    if batch.texture_due(&upload.staging) {
+                    if batch.staging_due(&upload.staging) {
                         batch.due.push(upload.staging.clone());
                     }
                     textures.push(upload.clone());
@@ -8169,6 +8169,9 @@ struct Batch {
     /// Staging buffers (by address) refreshed since the last title write,
     /// or due to be.
     textures: std::collections::HashSet<usize>,
+    /// Of those, the title memory each is read from (from, to, staging):
+    /// [`Batch::title_written_at`] makes due again only the ones over it.
+    texture_spans: Vec<(usize, usize, usize)>,
     /// Those due ([`Batch::refresh_textures`]).
     due: Vec<std::sync::Arc<crate::texture::Staging>>,
     /// What copies at their place in the submission's lists put into title
@@ -8656,9 +8659,27 @@ impl Batch {
     }
 
     /// Whether `staging` is still to be refreshed in this submission (and
-    /// notes it refreshed).
+    /// notes it refreshed). Its memory not known: any title write makes it
+    /// due again.
     fn texture_due<T>(&mut self, staging: &std::sync::Arc<T>) -> bool {
-        self.textures.insert(std::sync::Arc::as_ptr(staging) as *const () as usize)
+        self.texture_due_over(staging, 0, usize::MAX)
+    }
+
+    /// [`Batch::texture_due`] for a texture read from title memory
+    /// `[at, at + len)`.
+    fn texture_due_over<T>(&mut self, staging: &std::sync::Arc<T>, at: usize, len: usize) -> bool {
+        let key = std::sync::Arc::as_ptr(staging) as *const () as usize;
+        let due = self.textures.insert(key);
+        if due {
+            self.texture_spans.push((at, at.saturating_add(len), key));
+        }
+        due
+    }
+
+    /// [`Batch::texture_due_over`] for a texture's staging buffer.
+    fn staging_due(&mut self, staging: &std::sync::Arc<crate::texture::Staging>) -> bool {
+        let (at, len) = staging.memory();
+        self.texture_due_over(staging, at, len)
     }
 
 
@@ -8668,6 +8689,7 @@ impl Batch {
         self.flush();
         self.ahead.clear();
         self.textures.clear();
+        self.texture_spans.clear();
     }
 
     /// Before a step that writes title memory `[at, at + len)` and nothing
@@ -8686,9 +8708,25 @@ impl Batch {
             return;
         };
         let meets = |from: usize, to: usize| written.iter().any(|&(lo, hi)| from < hi && lo < to);
-        // (Textures as after any title write.)
+        // Textures over it: those due are brought up to date before it, those
+        // checked already are to be checked again; the others keep their place
+        // (some 1,000 such copies a frame made every texture of a submission
+        // due again after each, `VICTORY_TARGETED_FLUSH=0` does).
+        let (now, later) = split_meeting(std::mem::take(&mut self.due), |staging| {
+            let (at, len) = staging.memory();
+            meets(at, at.saturating_add(len))
+        });
+        self.due = now;
         self.refresh_textures();
-        self.textures.clear();
+        self.due = later;
+        let textures = &mut self.textures;
+        self.texture_spans.retain(|&(from, to, key)| {
+            let over = meets(from, to);
+            if over {
+                textures.remove(&key);
+            }
+            !over
+        });
         self.ahead.retain(|_, &mut (from, to)| !meets(from, to));
         let (now, later) = split_meeting(std::mem::take(&mut self.refreshes), |r| meets(r.1, r.2));
         self.refreshes = now;
@@ -8738,7 +8776,7 @@ impl Batch {
             let fronts: Vec<ListFront> = fronts.iter().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default()).collect();
             for front in &fronts {
                 for staging in &front.textures {
-                    if self.texture_due(staging) {
+                    if self.staging_due(staging) {
                         due.push(staging.clone());
                     }
                 }
@@ -8766,7 +8804,7 @@ impl Batch {
                     }
                     Step::GpuWrite(shadow, ..) => touches.push(Touch::Write(std::sync::Arc::as_ptr(shadow) as usize)),
                     Step::Texture(upload) if wide_textures() => {
-                        if self.texture_due(&upload.staging) {
+                        if self.staging_due(&upload.staging) {
                             due.push(upload.staging.clone());
                         }
                     }
@@ -11657,7 +11695,16 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         kept.sort_unstable();
         assert_eq!(kept, [1], "the range written over is to be brought up to date again");
         assert!(batch.refreshes.is_empty() && batch.index.is_empty());
-        assert!(batch.texture_due(&a), "textures are checked again, as after any title write");
+        assert!(batch.texture_due(&a), "a texture of unknown memory is checked again");
+        // Of textures of known memory, only the one over the write.
+        let (b, c) = (Arc::new(2u32), Arc::new(3u32));
+        assert!(batch.texture_due_over(&b, 0x8000, 0x1000));
+        assert!(batch.texture_due_over(&c, 0x3080, 0x1000));
+        batch.title_written_at(0x3000, 0x100);
+        assert!(!batch.texture_due_over(&b, 0x8000, 0x1000), "one elsewhere keeps its place");
+        assert!(batch.texture_due_over(&c, 0x3080, 0x1000), "one over the write is checked again");
+        batch.title_written();
+        assert!(batch.texture_due_over(&b, 0x8000, 0x1000) && batch.texture_spans.len() == 1);
     }
 
     #[test]
