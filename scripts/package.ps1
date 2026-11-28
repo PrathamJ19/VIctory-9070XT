@@ -1,7 +1,7 @@
 # Packs a ready-to-run VIctory-9070XT for a GitHub release: the built
 # target\diag\victory.exe with Setup.bat, Play.bat, the scripts, the starter
 # lists, the README and the licence, in one zip, so a user only unzips it, runs
-# Setup.bat (their game folder, optionally FSR 4) and then Play.bat.
+# Setup.bat (their game folder, optionally an FSR provider) and then Play.bat.
 # Nothing of the game, the cache or AMD's DLL goes in.
 #   scripts\package.ps1 -Version 0.1.0 [-Out <folder outside the repository>]
 param(
@@ -42,7 +42,7 @@ $note = @(
     "VIctory-9070XT $Version (commit $commit), built $(Get-Date -Format 'yyyy-MM-dd').",
     'Source: https://github.com/gta6enjoyerfrfr/VIctory-9070XT (GPL-3.0-or-later, see LICENSE).',
     '',
-    '1. Run Setup.bat: pick the folder with your copy of the title, and optionally AMD''s FSR 4 DLL.',
+    '1. Run Setup.bat: pick the folder with your copy of the title, and optionally an AMD FidelityFX upscaler DLL.',
     '2. Run Play.bat.',
     '',
     'No game files are included. You need your own copy of the game.'

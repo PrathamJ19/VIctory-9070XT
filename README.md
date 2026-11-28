@@ -3,7 +3,9 @@
 A fork of [VIctory-7900XTX](https://github.com/avatarmanz/VIctory-7900XTX), itself
 built on [VIctory](https://github.com/Marvisak/VIctory). VIctory is a compatibility
 layer that runs an Xbox Series X title natively on Windows, from files you supply.
-This fork is tuned for an **AMD Radeon RX 9070 XT** (RDNA 4) on a Ryzen 9 5950X.
+This setup targets an **AMD Radeon RX 6800** (RDNA 2). It has not yet been
+validated on that GPU; the original performance measurements below are from an
+RX 9070 XT and do not predict RX 6800 performance.
 
 **This repository contains no game files, code or assets.** You need your own
 copy of the game. It is not affiliated with or endorsed by the game's developer
@@ -26,7 +28,7 @@ Experimental. Tested on one PC only:
 |---|---|
 | CPU | AMD Ryzen 9 5950X (16 cores) |
 | RAM | 64 GB DDR4-3600 |
-| GPU | AMD Radeon RX 9070 XT, 16 GB |
+| GPU used for measurements | AMD Radeon RX 9070 XT, 16 GB |
 | OS | Windows 11 |
 | Frame rate | about 18 to 27 fps at 2560x1440, ray tracing off, depending on the scene |
 | Memory used | about 36 GB of RAM and 13 to 14 GB of VRAM (render scale 1.0) |
@@ -44,34 +46,36 @@ card (about 40 ms of work a frame). The 16 GB card's memory is the next one.
 - Some flicker of lights and distant objects.
 - The first run after a new build or driver is slow while pipelines compile
   (`-Precache` does it before the title starts).
-- AMD's RDNA 4 shader compiler crashes on 145 of the title's compute shaders.
-  They are listed in `<cache_dir>\pipelines\crashed-pipelines.txt` and skipped;
-  delete the file after a driver update to try them again.
+- Some RX 9070 XT driver versions crash while compiling particular shaders.
+  The RX 6800 setup does not pre-load that RDNA 4-specific skip list; shader
+  compiler crashes are still recorded at runtime.
 - The `release` build hangs at start. Use the `diag` build.
 
 ## What you need
 
 - Windows 11 x64 and a CPU with AVX2
-- An RX 9070 XT, or another Direct3D 12 GPU with shader model 6.6 and mesh shaders
+- An RX 6800-class Direct3D 12 GPU with shader model 6.6 and mesh shader support
 - 64 GB of RAM
 - Rust (the toolchain is pinned by `rust-toolchain.toml`) and the MSVC build tools
 - Your own dump of the title
-- Optional, for FSR 4: `amd_fidelityfx_upscaler_dx12.dll` (FSR 4.1.2) from AMD's
+- Optional FSR upscaling: `amd_fidelityfx_upscaler_dx12.dll` from AMD's
   [FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK).
-  It is not in this repository: it is AMD's own file, under AMD's license, and
-  about 58 MB.
+  Choose provider version 3.1.6 for the RX 6800; the SDK also includes FSR 4.1.2,
+  which is not the target for this GPU. The selected provider must be available
+  for the adapter.
+  The DLL is not included in this repository; obtain it from AMD's SDK.
 
 ## Folder layout
 
-The test PC keeps everything in one folder. Any drive works; the paths go in
+Keep everything in one folder if you like. Any drive works; the paths go in
 `victory.toml`.
 
 ```
 A:\gta666\
   victory-9070xt\          this repository
-  victory-9070xt-cache\    translated shaders and pipelines
-  victory-9070xt-data\     the title's saves and settings, and the logs
-  fidelityfx-4.1.2\        amd_fidelityfx_upscaler_dx12.dll (optional)
+  victory-rx6800-cache\    translated shaders and pipelines
+  victory-rx6800-data\     the title's saves and settings, and the logs
+  fidelityfx-sdk\          amd_fidelityfx_upscaler_dx12.dll (optional)
   gta6\                    your copy of the title
 ```
 
@@ -79,8 +83,9 @@ A:\gta666\
 
 1. Download `VIctory-9070XT-<version>.zip` from
    [Releases](https://github.com/gta6enjoyerfrfr/VIctory-9070XT/releases) and unzip it.
-2. Run **`Setup.bat`** and pick the folder with your copy of the title (and,
-   optionally, the folder with AMD's FSR 4 DLL).
+2. Run **`Setup.bat`** and pick the folder with your copy of the title and
+   the folder with AMD's FidelityFX upscaler DLL (needed by the default
+   `Play.bat` profile).
 3. Run **`Play.bat`**.
 
 The zip holds the built `victory.exe` with the files below; nothing of the game.
@@ -100,18 +105,23 @@ cargo build --locked --profile diag -p victory --features diagnostics
 Double-click **`Setup.bat`**. It asks for:
 
 1. your copy of the title (the folder with `game_scarlett_master.exe`),
-2. where VIctory keeps its cache (default: `victory-9070xt-cache` next to this folder),
-3. where the title's saves, settings and the logs go (default: `victory-9070xt-data`),
-4. optionally, the folder with AMD's FSR 4 DLL.
+2. where VIctory keeps its cache (default: `victory-rx6800-cache` next to this folder),
+3. where the title's saves, settings and the logs go (default: `victory-rx6800-data`),
+4. the folder containing `amd_fidelityfx_upscaler_dx12.dll` (needed for the
+   default `Play.bat` profile; skip it only if using a custom launch without FSR).
 
-It writes them to `victory.toml` in this folder. Run it again any time to change
-one. You can also edit `victory.toml` yourself (see `victory.example.toml`).
+It writes them to `victory.toml` in this folder. The default cache and data
+folders are `victory-rx6800-cache` and `victory-rx6800-data` next to this
+repository. Run setup again any time to change a folder. You can also edit
+`victory.toml` yourself (see `victory.example.toml`).
 
-It also copies the starter lists from `defaults\cache` into your cache folder
-(it never replaces ones already there):
+It also copies the compatible starter lists from `defaults\cache` into your
+cache folder (it never replaces ones already there). It excludes the known
+crashes list measured on RDNA 4; if reusing an RX 9070 XT cache, use a fresh
+cache folder or remove its RDNA 4-only entries from
+`<cache_dir>\pipelines\crashed-pipelines.txt`.
 
-- the shaders AMD's RDNA 4 compiler crashes on (driver 32.0.32029.2010), which
-  are skipped, and the translation fix that lets most of them compile;
+- translation fixes for shaders;
 - the ray-tracing shaders that only cost time with ray tracing off
   (`Play.bat` skips them with `-SkipRt`).
 
@@ -119,9 +129,10 @@ They hold shader hashes and our own labels only.
 
 ## How to run it
 
-Double-click **`Play.bat`**. It starts the title with the settings the test PC
-plays with (below). Open it in Notepad to change `VICTORY_OUTPUT` to your
-screen: `1920x1080`, `2560x1440` or `3840x2160`.
+Double-click **`Play.bat`**. It starts the title with the RX 6800 launch profile
+(below), using FSR 3.1.6 Performance at 1080p. This requires the FidelityFX
+provider folder to be configured during setup. Open it in Notepad to change
+`VICTORY_OUTPUT` to your screen: `1920x1080`, `2560x1440` or `3840x2160`.
 
 Or start it from PowerShell, with your own options:
 
@@ -130,11 +141,22 @@ scripts\play.ps1 -Console series-x -Precache
 ```
 
 Without `-Exe`, `play.ps1` takes the title from `victory.toml`.
+To select FSR 3.1 upscaling, configure the SDK folder in `Setup.bat`, then run:
+
+```powershell
+scripts\play.ps1 -Fsr quality -FsrVersion 3.1.6
+```
+
+The SDK DLL must expose the 3.1.6 provider for the active adapter. This adds
+upscaling only; FSR 3 frame generation is not implemented. The FSR 3.1 game
+profile has not yet been validated on an RX 6800.
 
 | Option | What it does |
 |---|---|
 | `-Precache` | Compiles every pipeline the title used before into the driver's cache first: minutes the first time, seconds after |
-| `-Fsr4K quality` | AMD FSR 4.1.2 upscaling (also `balanced`, `performance`). With `VICTORY_OUTPUT=2560x1440` it upscales to 1440p from 1706x960 |
+| `-Fsr quality` | Optional FSR upscaling (also `balanced`, `performance`) |
+| `-FsrVersion 3.1.6` | Select the SDK provider; defaults to `3.1.6` for RX 6800; use `4.1.2` where supported |
+| `-Fsr4K quality` | Legacy FSR 4 option (defaults to provider `4.1.2`) |
 | `-RayTracing` | The title's ray-traced indirect light: lit interiors, about a third slower |
 | `-SkipRt` | With ray tracing off, leaves out the ray-tracing shaders that then only cost time |
 | `-Safe` | Leaves out the newest, faster ways; try it first when something is wrong |
@@ -149,18 +171,19 @@ Settings worth knowing (pass them with `-More`):
 | `VICTORY_FRAME_INTERVAL_MS='16.667'` | Lets the title run up to 60 fps instead of 30 |
 | `VICTORY_BORDERLESS='1'` | Borderless fullscreen, which AMD Fluid Motion Frames needs |
 | `VICTORY_PRESENT_TEARING='1'` | Frames go out when ready, for a FreeSync display |
+| `VICTORY_TITLE_PRIORITIES='0'` | Keep the title's idle/lowest thread priorities unchanged; by default VIctory maps those to below-normal to avoid starvation |
 
-The settings the test PC plays with (ray tracing off, renderer patches on), as
+The RX 6800 launch profile (ray tracing off, renderer patches on, 1080p output), as
 `Play.bat` passes them:
 
 ```powershell
-scripts\play.ps1 -Console series-x -SkipRt -Precache -More @{
+scripts\play.ps1 -Console series-x -SkipRt -Precache -Fsr performance -FsrVersion 3.1.6 -More @{
   VICTORY_PORT_CONSTANTS='1'; VICTORY_PORT_DESCRIPTORS='1'; VICTORY_PORT_CBV='1'
   VICTORY_PORT_GUARD='1'; VICTORY_PORT_JOURNAL='1'; VICTORY_PORT_WIDE='1'; VICTORY_INPLACE='2'
   VICTORY_PIPELINE_BOOK='1'; VICTORY_PORT_CONSTANTS_ORDER_RUNS='1'; VICTORY_PORT_COPIES='1'
   VICTORY_PORT_DESCRIPTORS_CHECK='1024'; VICTORY_PORT_DESCRIPTORS_EVERY='1'; VICTORY_GUARD_HOT='100'
   VICTORY_REAPER='1'; VICTORY_JOIN_BARRIERS='1'; VICTORY_MAKE_ASIDE='1'; VICTORY_TEXTURE_LOOK_MS='500'
-  VICTORY_OUTPUT='2560x1440'; VICTORY_RENDER_SCALE='0.85' }
+  VICTORY_OUTPUT='1920x1080'; VICTORY_RENDER_SCALE='0.85' }
 ```
 
 Every `VICTORY_...` setting is described in a comment where the code reads it.
@@ -170,10 +193,11 @@ Each run writes a log to `<data_dir>\logs`.
 
 On top of VIctory-7900XTX:
 
-- **RDNA 4 support**: shaders AMD's compiler crashes on are caught, listed and
-  skipped, and the title is started again.
-- **FSR 4 at your screen's size**: `-Fsr4K` upscales to `VICTORY_OUTPUT`'s size
-  with AMD's PC FidelityFX DLL, not only to 4K.
+- **AMD compiler crash handling**: compiler crashes are caught and recorded,
+  and the title can be started again without the failing pipeline.
+- **Optional FSR 3.1 / FSR 4 upscaling**: `-Fsr` selects a quality mode and
+  `-FsrVersion` chooses the available SDK provider. Frame generation is not
+  included.
 - **Borderless fullscreen** (`VICTORY_BORDERLESS`) for AMD Fluid Motion Frames.
 - **Parallel page mapping**: the title's page mappings run on several threads,
   with a cap per frame.

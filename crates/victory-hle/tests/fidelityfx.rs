@@ -169,7 +169,15 @@ fn the_titles_upscaler_runs_on_the_host() {
             debug.iter().for_each(|d| d.EnableDebugLayer());
         }
     }
-    victory_hle::modules::fidelityfx::use_host_dir(std::path::Path::new(&dir)).unwrap();
+    let version = match std::env::var("VICTORY_FSR_VERSION").as_deref() {
+        Ok("3.1.6") => victory_hle::modules::fidelityfx::UpscalerVersion::Fsr3_1_6,
+        Ok("4.1.2") | Err(std::env::VarError::NotPresent) => {
+            victory_hle::modules::fidelityfx::UpscalerVersion::Fsr4_1_2
+        }
+        Ok(name) => panic!("unsupported VICTORY_FSR_VERSION={name}"),
+        Err(error) => panic!("invalid VICTORY_FSR_VERSION: {error}"),
+    };
+    victory_hle::modules::fidelityfx::use_host_dir(std::path::Path::new(&dir), version).unwrap();
     let Some(host) = victory_gpu::external::host_device() else {
         panic!("a FidelityFX directory was supplied but no native GPU is available");
     };

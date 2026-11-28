@@ -8,8 +8,9 @@
 # -Build        target\diag (the default, the build all measurements are of) or target\release
 # -More         other settings: -More @{VICTORY_PANEL='1'}
 # -Console      series-x (default) or series-s: the title's Series S profile (1080p, less to move each frame)
-# -Fsr4K        PC FidelityFX 4.1.2 (FSR 4) upscaling to 3840x2160, or to VICTORY_OUTPUT's size when
+# -Fsr          PC FidelityFX upscaling to 3840x2160, or to VICTORY_OUTPUT's size when
 #               -More sets it (quality, balanced or performance; Series X only)
+# -FsrVersion   provider version: 3.1.6 (default) or 4.1.2; legacy -Fsr4K defaults to 4.1.2
 # -Precache     first compiles the host pipelines of every pipeline the title ever created
 #               (VICTORY_PIPELINE_BOOK writes them down) into the driver's shader cache, with
 #               this run's settings: all of them once (minutes), then only new ones (seconds)
@@ -26,7 +27,9 @@ param(
     [hashtable]$More = @{},
     [int]$Retries = 25,
     [ValidateSet('series-x', 'series-s')][string]$Console = 'series-x',
+    [ValidateSet('quality', 'balanced', 'performance')][string]$Fsr,
     [ValidateSet('quality', 'balanced', 'performance')][string]$Fsr4K,
+    [ValidateSet('3.1.6', '4.1.2')][string]$FsrVersion,
     [switch]$Precache,
     [switch]$PrecacheOnly,
     [string[]]$WarmArgs = @()
@@ -46,9 +49,9 @@ if (-not $Exe) {
     $Exe = Join-Path $gameLine.Matches[0].Groups[1].Value 'game_scarlett_master.exe'
 }
 $settings = @{
-    VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_RELAY = '2'; VICTORY_WIDE_BACK = '1'; VICTORY_CARD_REHASH_RUNS = '1'
+    VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_RELAY = '0'; VICTORY_WIDE_BACK = '1'; VICTORY_CARD_REHASH_RUNS = '1'
     VICTORY_JOIN_COPIES = '1'; VICTORY_INDIRECT_WINDOW = '1'; VICTORY_RELAY_COPY = '1'; VICTORY_CARD_STEPS = '2'
-    VICTORY_INDIRECT_BATCH = '2'; VICTORY_MAP_THREADS = '8'; VICTORY_MAP_SPILL_THREADS = '2'; VICTORY_TITLE_PRIORITIES = '0'; VICTORY_CARD_AWAKE = '1'
+    VICTORY_INDIRECT_BATCH = '2'; VICTORY_MAP_THREADS = '8'; VICTORY_MAP_SPILL_THREADS = '2'; VICTORY_CARD_AWAKE = '1'
     VICTORY_SHOW_AFTER = '1'; VICTORY_AMBIENT = '0.8'; VICTORY_D3D12_DRED = 'light'
 }
 if ($Safe) {
@@ -57,7 +60,16 @@ if ($Safe) {
     $settings.VICTORY_THIN = '1'; $settings.VICTORY_JOIN_PARTS = '8'; $settings.VICTORY_UPLOAD_AHEAD = '1'
 }
 if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
-if ($Fsr4K) { $settings.VICTORY_FSR_4K = $Fsr4K.ToLowerInvariant() }
+if ($Fsr -and $Fsr4K) { throw 'Use -Fsr or the legacy -Fsr4K option, not both.' }
+if (-not $FsrVersion) {
+    if ($Fsr4K) { $FsrVersion = '4.1.2' }
+    else { $FsrVersion = '3.1.6' }
+}
+if ($Fsr4K) { $Fsr = $Fsr4K }
+if ($Fsr) {
+    $settings.VICTORY_FSR_4K = $Fsr.ToLowerInvariant()
+    $settings.VICTORY_FSR_VERSION = $FsrVersion
+}
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 # -SkipRt: the shaders that only cost time with ray tracing off are left out
 # (<cache_dir>\pipelines\skip-rt.txt, which Setup.bat copies in).

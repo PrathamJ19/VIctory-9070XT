@@ -1,6 +1,6 @@
-# Sets VIctory-9070XT up for this PC (Setup.bat starts it): asks where your copy
+# Sets VIctory up for this PC (Setup.bat starts it): asks where your copy
 # of the title is, where VIctory keeps its cache and the title's data, and,
-# optionally, where AMD's FSR 4 upscaler DLL is. Then it writes victory.toml in
+# optionally, where AMD's FidelityFX upscaler DLL is. Then it writes victory.toml in
 # the repository's folder, where victory and scripts\play.ps1 read it.
 # Run it again any time to change a folder; the old file is kept as victory.toml.bak.
 #
@@ -85,7 +85,7 @@ function Format-TomlString([string]$value) {
     return "'" + $value + "'"
 }
 
-Write-Host 'VIctory-9070XT setup: where your files are on this PC.'
+Write-Host 'VIctory setup for RX 6800: where your files are on this PC.'
 Write-Host "It writes $Config."
 
 # 1. The title.
@@ -112,19 +112,23 @@ function Resolve-Made([string]$path, [string]$what) {
 $cache = $CacheDir
 if (-not $cache) {
     $default = Get-Current 'cache_dir'
-    if (-not $default) { $default = Join-Path $parent 'victory-9070xt-cache' }
+    if (-not $default -or (Split-Path $default -Leaf) -ieq 'victory-9070xt-cache') {
+        $default = Join-Path $parent 'victory-rx6800-cache'
+    }
     if ($asked) { $cache = Read-Folder '2. Where VIctory keeps translated shaders and pipelines (it grows large: a fast drive is best).' $default }
     else { $cache = $default }
 }
 $cache = Resolve-Made $cache 'cache'
-# The starter lists (defaults\cache: the shaders AMD's RDNA 4 compiler crashes on,
-# their translation fixes, the No RT skip list) go into the cache, unless the
-# cache already has its own.
+# The starter lists (defaults\cache: translation fixes and the No RT skip list)
+# go into the cache, unless the cache already has its own. The RDNA 4 crash list
+# is deliberately excluded: it is specific to the RX 9070 XT's driver and could
+# incorrectly skip valid pipelines on the RX 6800.
 $starters = Join-Path $root 'defaults\cache'
 $copied = 0
 if (Test-Path -LiteralPath $starters) {
     foreach ($file in Get-ChildItem -LiteralPath $starters -Recurse -File) {
         $rel = $file.FullName.Substring($starters.Length).TrimStart('\')
+        if ($rel -ieq 'pipelines\crashed-pipelines.txt') { continue }
         $to = Join-Path $cache $rel
         if (-not (Test-Path -LiteralPath $to)) {
             New-Item -ItemType Directory -Force -Path (Split-Path $to -Parent) | Out-Null
@@ -136,20 +140,20 @@ if (Test-Path -LiteralPath $starters) {
 $data = $DataDir
 if (-not $data) {
     $default = Get-Current 'data_dir'
-    if (-not $default) { $default = Join-Path $parent 'victory-9070xt-data' }
+    if (-not $default) { $default = Join-Path $parent 'victory-rx6800-data' }
     if ($asked) { $data = Read-Folder "3. Where the title's saves and settings, and the logs, are kept." $default }
     else { $data = $default }
 }
 $data = Resolve-Made $data 'data'
 
-# 4. Optional: AMD's FSR 4 upscaler.
+# 4. Optional: AMD FidelityFX upscaler provider.
 $ffx = $FidelityFxDir
 if (-not $PSBoundParameters.ContainsKey('FidelityFxDir')) {
     $current = Get-Current 'fidelityfx_dir'
     if ($asked) {
         Write-Host ''
-        Write-Host "4. Optional, for FSR 4 (-Fsr4K): the folder that holds $dllName,"
-        Write-Host '   from AMD''s FidelityFX SDK (FSR 4.1.2).'
+        Write-Host "4. Optional, for FSR upscaling (-Fsr): the folder that holds $dllName,"
+        Write-Host '   from an AMD FidelityFX SDK build that provides FSR 3.1.6 or 4.1.2.'
         $hint = '   Press Enter to skip'
         if ($current) { $hint += ", K to keep $current" }
         $answer = (Read-Host "$hint, or type its path").Trim().Trim('"')
@@ -164,7 +168,7 @@ if ($ffx) {
     if (Test-Path -LiteralPath (Join-Path $ffx $dllName)) {
         $ffx = [IO.Path]::GetFullPath($ffx).TrimEnd('\')
     } else {
-        Write-Host "   $dllName is not in $ffx; FSR 4 is left out."
+        Write-Host "   $dllName is not in $ffx; FSR upscaling is left out."
         $ffx = $null
     }
 }
@@ -177,7 +181,7 @@ if (Test-Path -LiteralPath $Config) {
 }
 
 $lines = @(
-    '# Configuration for VIctory-9070XT, written by Setup.bat (run it again to change it).',
+    '# Configuration for VIctory on RX 6800, written by Setup.bat (run it again to change it).',
     '# Every path must be OUTSIDE the repository; the tools refuse otherwise.',
     '# Environment variables (VICTORY_GAME_DIR and the like) take precedence over this file.',
     '',
@@ -187,7 +191,7 @@ $lines = @(
     "data_dir = $(Format-TomlString $data)"
 )
 if ($ffx) {
-    $lines += "# AMD's FSR 4.1.2 upscaler, for -Fsr4K."
+    $lines += '# AMD FidelityFX upscaler provider directory, for -Fsr.'
     $lines += "fidelityfx_dir = $(Format-TomlString $ffx)"
 }
 $lines += $tests
@@ -199,7 +203,7 @@ Write-Host "Saved $Config"
 Write-Host "   the title:  $game"
 Write-Host "   cache:      $cache ($copied starter lists copied in)"
 Write-Host "   data, logs: $data"
-if ($ffx) { Write-Host "   FSR 4:      $ffx" } else { Write-Host '   FSR 4:      not set' }
+if ($ffx) { Write-Host "   FSR provider: $ffx" } else { Write-Host '   FSR provider: not set' }
 Write-Host ''
 if (-not (Test-Path -LiteralPath (Join-Path $root 'target\diag\victory.exe'))) {
     Write-Host 'Next: build it once (README.md, "Build"):'

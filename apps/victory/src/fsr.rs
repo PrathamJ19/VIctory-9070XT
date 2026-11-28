@@ -1,4 +1,4 @@
-//! Series X SDR profiles for the title's PC FidelityFX dispatch (FSR 4.1.2):
+//! Series X SDR profiles for the title's PC FidelityFX dispatch:
 //! the title's own 4K output, or the size `VICTORY_OUTPUT` asks for (its
 //! output patch, `victory_loader::resolution`, applies with FSR too). FSR
 //! renders at the preset's share of that output and upscales to it.
@@ -17,19 +17,6 @@ pub(super) enum FsrPreset {
 }
 
 impl FsrPreset {
-    pub(super) fn requested() -> Result<Option<Self>> {
-        match std::env::var("VICTORY_FSR_4K") {
-            Err(std::env::VarError::NotPresent) => Ok(None),
-            Ok(name) if name == "0" => Ok(None),
-            Ok(name) => Self::from_name(&name.trim().to_ascii_lowercase())
-                .map(Some)
-                .with_context(|| {
-                    format!("VICTORY_FSR_4K={name}: expected quality, balanced, performance or 0")
-                }),
-            Err(error) => Err(error.into()),
-        }
-    }
-
     pub(super) fn from_name(name: &str) -> Option<Self> {
         match name {
             "quality" => Some(Self::Quality),
@@ -69,10 +56,73 @@ impl FsrPreset {
     }
 }
 
-pub(super) fn prepare_fsr_4k(image: &mut PreparedImage, preset: FsrPreset) -> Result<()> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FsrVersion {
+    Fsr3_1_6,
+    Fsr4_1_2,
+}
+
+impl FsrVersion {
+    pub(super) fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "3.1.6" => Some(Self::Fsr3_1_6),
+            "4.1.2" => Some(Self::Fsr4_1_2),
+            _ => None,
+        }
+    }
+
+    pub(super) fn requested() -> Result<Self> {
+        let name = match std::env::var("VICTORY_FSR_VERSION") {
+            Ok(name) => name,
+            Err(std::env::VarError::NotPresent) => "4.1.2".to_owned(),
+            Err(error) => return Err(error.into()),
+        };
+        Self::from_name(name.trim())
+            .with_context(|| format!("VICTORY_FSR_VERSION={name}: expected 3.1.6 or 4.1.2"))
+    }
+
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Fsr3_1_6 => "3.1.6",
+            Self::Fsr4_1_2 => "4.1.2",
+        }
+    }
+
+    pub(super) fn provider(self) -> victory_hle::modules::fidelityfx::UpscalerVersion {
+        match self {
+            Self::Fsr3_1_6 => victory_hle::modules::fidelityfx::UpscalerVersion::Fsr3_1_6,
+            Self::Fsr4_1_2 => victory_hle::modules::fidelityfx::UpscalerVersion::Fsr4_1_2,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct FsrSelection {
+    pub(super) version: FsrVersion,
+    pub(super) preset: FsrPreset,
+}
+
+impl FsrSelection {
+    pub(super) fn requested() -> Result<Option<Self>> {
+        let name = match std::env::var("VICTORY_FSR_4K") {
+            Err(std::env::VarError::NotPresent) => return Ok(None),
+            Ok(name) if name == "0" => return Ok(None),
+            Ok(name) => name,
+            Err(error) => return Err(error.into()),
+        };
+        let preset = FsrPreset::from_name(&name.trim().to_ascii_lowercase())
+            .context("VICTORY_FSR_4K: expected quality, balanced, performance or 0")?;
+        Ok(Some(Self {
+            version: FsrVersion::requested()?,
+            preset,
+        }))
+    }
+}
+
+pub(super) fn prepare_fsr(image: &mut PreparedImage, preset: FsrPreset) -> Result<()> {
     ensure!(
         image.original_hash.to_hex().as_str() == RETAIL_BUILD,
-        "FSR at 4K is unavailable for this retail game build"
+        "FSR is unavailable for this retail game build"
     );
     ensure!(
         *field::<16>(image, SDR_MODE)? == STOCK_SDR_MODE,
@@ -140,7 +190,7 @@ pub(super) fn prepare_fsr_4k(image: &mut PreparedImage, preset: FsrPreset) -> Re
         quality = preset.mode(),
         expected_render = ?preset.render_size(output),
         ?output,
-        "Selected Series X FSR (PC FidelityFX 4.1.2)"
+        "Selected Series X FSR (PC FidelityFX)"
     );
     Ok(())
 }
@@ -166,8 +216,14 @@ mod tests {
     fn fsr_renders_at_the_preset_s_share_of_the_output() {
         assert_eq!(FsrPreset::Quality.render_size([2560, 1440]), [1706, 960]);
         assert_eq!(FsrPreset::Balanced.render_size([2560, 1440]), [1505, 847]);
-        assert_eq!(FsrPreset::Performance.render_size([2560, 1440]), [1280, 720]);
-        assert_eq!(FsrPreset::Performance.render_size([3840, 2160]), [1920, 1080]);
+        assert_eq!(
+            FsrPreset::Performance.render_size([2560, 1440]),
+            [1280, 720]
+        );
+        assert_eq!(
+            FsrPreset::Performance.render_size([3840, 2160]),
+            [1920, 1080]
+        );
     }
 
     #[test]
@@ -184,7 +240,7 @@ mod tests {
             let mut image = victory_loader::prepare(&bytes).unwrap();
             let scanout = *field::<5>(&mut image, 0x0247_ad4a).unwrap();
             let settings = *field::<8>(&mut image, 0x0580_48d4).unwrap();
-            prepare_fsr_4k(&mut image, preset).unwrap();
+            prepare_fsr(&mut image, preset).unwrap();
             assert_eq!(*field::<16>(&mut image, SDR_MODE).unwrap(), STOCK_SDR_MODE);
             assert_eq!(*field::<5>(&mut image, 0x0247_ad4a).unwrap(), scanout);
             assert_eq!(*field::<8>(&mut image, 0x0580_48d4).unwrap(), settings);
@@ -202,5 +258,18 @@ mod tests {
             let scale = f32::from_le_bytes(*field::<4>(&mut image, reference).unwrap());
             assert_eq!([3840.0, 2160.0].map(|w| (w * scale) as u32), size);
         }
+    }
+
+    #[test]
+    fn supported_fsr_versions_select_the_expected_provider() {
+        assert_eq!(FsrVersion::from_name("3.1.6"), Some(FsrVersion::Fsr3_1_6));
+        assert_eq!(FsrVersion::from_name("4.1.2"), Some(FsrVersion::Fsr4_1_2));
+        assert_eq!(FsrVersion::from_name("3.1.60"), None);
+        assert_eq!(FsrVersion::Fsr3_1_6.name(), "3.1.6");
+        assert_eq!(FsrVersion::Fsr4_1_2.name(), "4.1.2");
+        assert!(matches!(
+            FsrVersion::Fsr3_1_6.provider(),
+            victory_hle::modules::fidelityfx::UpscalerVersion::Fsr3_1_6
+        ));
     }
 }

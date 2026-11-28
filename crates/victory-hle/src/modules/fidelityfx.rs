@@ -1,6 +1,6 @@
 //! `amd_fidelityfx_loader_xbox.dll`: AMD FidelityFX's API, served by the
 //! host's PC build of it on the host GPU when the user names a folder that
-//! holds one (`VICTORY_FIDELITYFX_DIR`) and selects a 4K FSR profile.
+//! holds one (`VICTORY_FIDELITYFX_DIR`) and selects an FSR profile.
 //! Other profiles keep the title's own console DLLs.
 //!
 //! Both builds have the same API (the FidelityFX SDK's, MIT): five functions
@@ -157,6 +157,27 @@ struct Host {
     dispatch: Call,
     device: ID3D12Device,
     provider_id: u64,
+    provider_version: UpscalerVersion,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UpscalerVersion {
+    Fsr3_1_6,
+    Fsr4_1_2,
+}
+
+impl UpscalerVersion {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Fsr3_1_6 => "3.1.6",
+            Self::Fsr4_1_2 => "4.1.2",
+        }
+    }
+
+    fn matches(self, name: &str) -> bool {
+        name.strip_prefix(self.name())
+            .is_some_and(|suffix| !suffix.starts_with(|c: char| c.is_ascii_digit()))
+    }
 }
 
 struct Library(windows_sys::Win32::Foundation::HMODULE);
@@ -231,11 +252,11 @@ macro_rules! once {
 }
 
 /// Select the PC provider before the title's import registry is initialized.
-pub fn use_host_dir(dir: &Path) -> Result<(), String> {
-    let (host, version) = load(dir)?;
+pub fn use_host_dir(dir: &Path, version: UpscalerVersion) -> Result<(), String> {
+    let (host, provider) = load(dir, version)?;
     HOST.set(host)
         .map_err(|_| String::from("FidelityFX provider already initialized"))?;
-    tracing::info!(folder = %dir.display(), version, "FidelityFX: selected PC upscaler");
+    tracing::info!(folder = %dir.display(), provider, "FidelityFX: selected PC upscaler");
     Ok(())
 }
 
@@ -244,7 +265,7 @@ pub fn serving() -> bool {
     HOST.get().is_some()
 }
 
-fn load(dir: &Path) -> Result<(Host, String), String> {
+fn load(dir: &Path, version: UpscalerVersion) -> Result<(Host, String), String> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::System::LibraryLoader::{
         GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
@@ -276,7 +297,7 @@ fn load(dir: &Path) -> Result<(Host, String), String> {
     let device = victory_gpu::external::host_device().ok_or("there is no host GPU")?;
     // SAFETY: the SDK's ffxQuery export, with its declared signature.
     let query = unsafe { std::mem::transmute::<*const c_void, Call>(find(c"ffxQuery")?) };
-    let (provider_id, version) = select_version(query, &device)?;
+    let (provider_id, provider) = select_version(query, &device, version)?;
     // SAFETY: the API's exports, with its signatures.
     let host = unsafe {
         Host {
@@ -288,18 +309,18 @@ fn load(dir: &Path) -> Result<(Host, String), String> {
             _library: library,
             device,
             provider_id,
+            provider_version: version,
         }
     };
-    Ok((host, version))
-}
-
-fn is_fsr_4_1_2(name: &str) -> bool {
-    name.strip_prefix("4.1.2")
-        .is_some_and(|suffix| !suffix.starts_with(|c: char| c.is_ascii_digit()))
+    Ok((host, provider))
 }
 
 /// The SDK supplies the version id to put in the context creation chain.
-fn select_version(query_fn: Call, device: &ID3D12Device) -> Result<(u64, String), String> {
+fn select_version(
+    query_fn: Call,
+    device: &ID3D12Device,
+    requested: UpscalerVersion,
+) -> Result<(u64, String), String> {
     let mut count = 0u64;
     let mut query = GetVersions {
         header: Header {
@@ -337,14 +358,15 @@ fn select_version(query_fn: Call, device: &ID3D12Device) -> Result<(u64, String)
             let name = unsafe { CStr::from_ptr(name) }
                 .to_string_lossy()
                 .into_owned();
-            if is_fsr_4_1_2(&name) {
+            if requested.matches(&name) {
                 return Ok((id, name));
             }
             available.push(name);
         }
     }
     Err(format!(
-        "no FSR 4.1.2 provider for this adapter (available: {})",
+        "no FSR {} provider for this adapter (available: {})",
+        requested.name(),
         available.join(", ")
     ))
 }
@@ -442,12 +464,15 @@ extern "C" fn ffxCreateContext(
         .then(|| unsafe { CStr::from_ptr(version.name) }.to_string_lossy());
     if query_code != OK
         || version.id != host.provider_id
-        || !name.as_deref().is_some_and(is_fsr_4_1_2)
+        || !name
+            .as_deref()
+            .is_some_and(|name| host.provider_version.matches(name))
     {
         tracing::warn!(
             query_code,
             provider = name.as_deref().unwrap_or("?"),
-            "FidelityFX created a different provider than the requested 4.1.2"
+            requested = host.provider_version.name(),
+            "FidelityFX created a different provider than requested"
         );
         // SAFETY: the PC provider just created the context with this allocator.
         unsafe { (host.destroy)(context, memory) };
@@ -693,7 +718,7 @@ fn record_dispatch(
     once!(info, formats = ?textures.iter().map(|t| {
         // SAFETY: a live texture.
         unsafe { t.GetDesc() }.Format.0
-    }).collect::<Vec<_>>(), "FidelityFX: first upscaling, host formats of its textures");
+    }).collect::<Vec<_>>(),     "FidelityFX: first upscaling, host formats of its textures");
     dispatch.list = list.commands().as_raw();
     // SAFETY: the PC dispatch on host objects. The context is live and locked.
     let code = unsafe { (host.dispatch)(context, &raw mut dispatch.header) };
@@ -702,13 +727,15 @@ fn record_dispatch(
         ctx.first_dispatch.call_once(|| {
             tracing::info!(render = ?dispatch.render_size, output = ?output_size, ?backing_extents,
                 jitter = ?dispatch.jitter, motion_vector_scale = ?dispatch.motion_scale,
-                "FidelityFX 4 recorded the title's temporal dispatch");
+                version = host.provider_version.name(),
+                "FidelityFX recorded the title's temporal dispatch");
         });
     } else {
         once!(
             warn,
             code,
-            "FidelityFX 4 provider rejected the title dispatch"
+            version = host.provider_version.name(),
+            "FidelityFX provider rejected the title dispatch"
         );
     }
     code
@@ -814,7 +841,12 @@ mod tests {
     #[test]
     fn without_the_dll_the_titles_own_runs() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(load(dir.path()).err().unwrap().contains(DLL));
+        assert!(
+            load(dir.path(), UpscalerVersion::Fsr4_1_2)
+                .err()
+                .unwrap()
+                .contains(DLL)
+        );
         assert!(!serving());
         let symbol = victory_pe::ImportSymbol::Name {
             hint: 0,
@@ -833,5 +865,15 @@ mod tests {
         assert_eq!(host_state(0x2), Some(0x8));
         assert_eq!(host_state(0x200), Some(0x10));
         assert_eq!(host_state(0x14), None);
+    }
+
+    #[test]
+    fn provider_versions_match_exact_sdk_versions() {
+        assert!(UpscalerVersion::Fsr3_1_6.matches("3.1.6"));
+        assert!(UpscalerVersion::Fsr3_1_6.matches("3.1.6-driver"));
+        assert!(!UpscalerVersion::Fsr3_1_6.matches("3.1.60"));
+        assert!(!UpscalerVersion::Fsr3_1_6.matches("4.1.2"));
+        assert!(UpscalerVersion::Fsr4_1_2.matches("4.1.2"));
+        assert!(!UpscalerVersion::Fsr4_1_2.matches("3.1.6"));
     }
 }

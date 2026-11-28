@@ -5,8 +5,8 @@ use anyhow::{Context, Result};
 use crate::{Console, Unimplemented};
 
 #[cfg(windows)]
-#[path = "fsr_4k.rs"]
-mod fsr_4k;
+#[path = "fsr.rs"]
+mod fsr;
 
 #[cfg(any(windows, test))]
 const SKIP_CPU_CHECK_ENV: &str = "VICTORY_SKIP_CPU_CHECK";
@@ -59,7 +59,7 @@ pub fn run(
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
     let cfg = victory_core::Config::load()?;
-    let fsr = fsr_4k::FsrPreset::requested()?;
+    let fsr = fsr::FsrSelection::requested()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let mut prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
@@ -71,19 +71,32 @@ pub fn run(
     let images = cfg.cache_subdir("images")?;
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     let image = if let Some(preset) = fsr {
-        anyhow::ensure!(matches!(console, Console::SeriesX), "FSR requires Series X mode");
-        fsr_4k::prepare_fsr_4k(&mut prepared, preset)?;
+        anyhow::ensure!(
+            matches!(console, Console::SeriesX),
+            "FSR requires Series X mode"
+        );
+        fsr::prepare_fsr(&mut prepared, preset.preset)?;
         let dir = cfg.fidelityfx_dir.as_deref().context(
             "FSR requires amd_fidelityfx_upscaler_dx12.dll. Set VICTORY_FIDELITYFX_DIR or [paths].fidelityfx_dir to its folder.",
         )?;
         // Select the provider before the first lookup builds the import registry.
-        victory_hle::modules::fidelityfx::use_host_dir(dir)
+        victory_hle::modules::fidelityfx::use_host_dir(dir, preset.version.provider())
             .map_err(anyhow::Error::msg)
-            .with_context(|| format!("loading FSR 4.1.2 from {}", dir.display()))?;
+            .with_context(|| {
+                format!(
+                    "loading FSR {} from {}",
+                    preset.version.name(),
+                    dir.display()
+                )
+            })?;
         // SAFETY: Windows supports setting the environment across threads.
         // No title code has run or queried DXGI yet.
         unsafe { std::env::set_var("VICTORY_DISPLAY_MODE", "3840x2160") };
-        let cache = cfg.cache_subdir(&format!("images/fsr-{}-4k-sdr", preset.name()))?;
+        let cache = cfg.cache_subdir(&format!(
+            "images/fsr-{}-{}-sdr",
+            preset.version.name(),
+            preset.preset.name()
+        ))?;
         victory_loader::load(&prepared, &cache)?
     } else {
         victory_loader::load(&prepared, &images)?
@@ -200,9 +213,19 @@ pub fn run(
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped, nothing of it has run yet, and the
         // marks are a static.
-        let done = unsafe { apply(image.base(), size, victory_hle::port_descriptors::marks_address(), &SITES) };
+        let done = unsafe {
+            apply(
+                image.base(),
+                size,
+                victory_hle::port_descriptors::marks_address(),
+                &SITES,
+            )
+        };
         let patched = done.iter().filter(|d| **d == Hooked::Done).count();
-        println!("renderer port 2: {patched} of {} descriptor record stores of the title patched", SITES.len());
+        println!(
+            "renderer port 2: {patched} of {} descriptor record stores of the title patched",
+            SITES.len()
+        );
         victory_hle::port_descriptors::hooked(image.base(), size, patched);
         // VICTORY_PORT_COPIES=1: the frame allocator's table copies the six
         // stores miss (its own memcpy, a 128-byte copy) mark their slots too.
@@ -212,9 +235,19 @@ pub fn run(
             use victory_loader::descriptor_sites::{TITLE_MEMCPY, apply_copies};
             let hook = victory_hle::port_descriptors::title_copy_hook(image.base() + TITLE_MEMCPY);
             // SAFETY: as above; the hook is a function of ours.
-            let done = unsafe { apply_copies(image.base(), size, victory_hle::port_descriptors::marks_address(), hook) };
+            let done = unsafe {
+                apply_copies(
+                    image.base(),
+                    size,
+                    victory_hle::port_descriptors::marks_address(),
+                    hook,
+                )
+            };
             let copies = done.iter().filter(|d| **d == Hooked::Done).count();
-            println!("renderer port 2: {copies} of {} table copies of the title patched", done.len());
+            println!(
+                "renderer port 2: {copies} of {} table copies of the title patched",
+                done.len()
+            );
         }
     }
     // The frame rate (VICTORY_FRAME_INTERVAL_MS, off without it): our frame
@@ -237,12 +270,14 @@ pub fn run(
                     title_interval_us(rate, false)
                 );
             }
-            None => println!("frame rate: our clock {ms} ms; the title's own rate (30) left as it is"),
+            None => {
+                println!("frame rate: our clock {ms} ms; the title's own rate (30) left as it is")
+            }
         }
     }
     // The output size and render scale (VICTORY_OUTPUT, VICTORY_RENDER_SCALE,
     // VICTORY_UPSCALER; each off without it). With FSR only the output size:
-    // FSR's own patches (`fsr_4k`) pick the upscaler and its scale, in the
+    // FSR's own patches (`fsr`) pick the upscaler and its scale, in the
     // places the other two would change.
     #[cfg(windows)]
     if execute {
@@ -348,7 +383,11 @@ fn timers(base: usize, size: usize) {
     if std::env::var("VICTORY_TIMER_LOG").ok().as_deref() != Some("1") {
         return;
     }
-    if TIMERS.iter().chain([&FRAME_US, &LIMITER_ON]).any(|&rva| rva + 0x14 > size) {
+    if TIMERS
+        .iter()
+        .chain([&FRAME_US, &LIMITER_ON])
+        .any(|&rva| rva + 0x14 > size)
+    {
         return;
     }
     std::thread::spawn(move || {
@@ -363,7 +402,12 @@ fn timers(base: usize, size: usize) {
                 .iter()
                 .map(|&t| {
                     let step = f32::from_bits(u32_at(t + 0xc));
-                    format!("{} {} {step:.4} {}", u32_at(t), u32_at(t + 4), u32_at(t + 0x10))
+                    format!(
+                        "{} {} {step:.4} {}",
+                        u32_at(t),
+                        u32_at(t + 4),
+                        u32_at(t + 0x10)
+                    )
                 })
                 .collect();
             eprintln!(
