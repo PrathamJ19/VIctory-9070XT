@@ -146,6 +146,12 @@ pub(crate) fn send(job: &Arc<Job>) {
     QUEUE.1.notify_one();
 }
 
+/// Whether an upload of `resource` is on its way here: a list that records
+/// one now waits for it to have run first ([`listed`]).
+pub(crate) fn on_its_way(resource: This) -> bool {
+    crate::resource::host_copy(resource).is_some_and(|copy| copy.ahead.load(Relaxed) == PENDING)
+}
+
 /// A list is about to record an upload into `copy`: one on its way here runs
 /// first, and no other is taken after it.
 pub(crate) fn listed(copy: &HostTexture) {

@@ -198,6 +198,19 @@ fn bake_exact() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_BAKE_EXACT").is_none_or(|v| v != "0"))
 }
 
+/// Whether the pass over textures picked by index waits for an upload of a
+/// texture on its way on the copy queue before recording its own
+/// (`VICTORY_AHEAD_WAIT=1`); by default such a slot waits for the next frame
+/// instead, if it shows the new view only after an upload.
+fn ahead_wait() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_AHEAD_WAIT").is_some_and(|v| v == "1"))
+}
+
+/// Slots of textures picked by index left for the next frame because an
+/// upload of their texture was on its way ([`ahead_wait`]), since the start.
+pub(crate) static HEAP_TEXTURES_ON_THEIR_WAY: AtomicU64 = AtomicU64::new(0);
+
 /// Whether a texture found changed with nothing to tell of it is looked at
 /// again in the next frame (`VICTORY_RECHECK_SOON=0`: after four, as
 /// before).
@@ -2763,6 +2776,22 @@ impl State {
                 }
             }
             let late = late && ahead.is_none();
+            // An upload of it on its way on the copy queue (`texture::ahead`):
+            // the list's would wait here for it to have run, up to a second in
+            // waits of 50 ms on the thread that records the frame (run
+            // 2026-11-28 10:50: 122 such waits in three frames of a timeline).
+            // A slot that shows the new view only after an upload (`late`,
+            // `shows_other`) shows what it showed, and is looked at again in
+            // the next frame. `VICTORY_AHEAD_WAIT=1`: waited for, as before.
+            if ahead.is_none()
+                && (late || shows_other)
+                && !ahead_wait()
+                && crate::texture::ahead::on_its_way(resource)
+            {
+                HEAP_TEXTURES_ON_THEIR_WAY.fetch_add(1, Ordering::Relaxed);
+                host.texture_slot_again(index, write, frame + 1);
+                continue;
+            }
             if let Some(view) = &view
                 && ahead.is_none()
             {

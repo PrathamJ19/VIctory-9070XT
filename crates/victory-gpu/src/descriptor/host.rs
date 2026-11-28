@@ -1178,6 +1178,14 @@ impl TextureQueue {
         }
     }
 
+    /// Slot `index` is left as it is for now: due again from frame `due`,
+    /// nothing else known of it changes.
+    fn again(&mut self, index: u32, write: u64, due: u64) {
+        if let Some(w) = self.same(index, write) {
+            w.due = w.due.max(due);
+        }
+    }
+
     /// The card has room again at `frame`: the slots held back for lack of
     /// it are due now, as if they had never been held. Returns how many.
     fn room(&mut self, frame: u64) -> usize {
@@ -2016,6 +2024,11 @@ impl HostHeap {
     /// See [`TextureQueue::hold`].
     pub(crate) fn texture_slot_held(&self, index: u32, write: u64, due: u64) {
         self.textures.lock().unwrap_or_else(|e| e.into_inner()).hold(index, write, due);
+    }
+
+    /// See [`TextureQueue::again`].
+    pub(crate) fn texture_slot_again(&self, index: u32, write: u64, due: u64) {
+        self.textures.lock().unwrap_or_else(|e| e.into_inner()).again(index, write, due);
     }
 
     /// See [`TextureQueue::room`].
