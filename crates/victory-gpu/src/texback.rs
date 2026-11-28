@@ -161,28 +161,42 @@ impl Target {
     pub(crate) fn new(resource: This) -> Option<Self> {
         // Keep the host copy independently of the title's resource lifetime.
         let copy = crate::resource::host_copy(resource)?;
-        // ([`free`]) Without the runtime's lock: the ticket is kept only if
-        // no invalidation was asked for while the texture's place was read;
-        // a few tries, then the lock as before.
-        if free() {
-            TRACKING.store(true, Ordering::SeqCst);
-            for _ in 0..4 {
-                let since = ASKED.load(Ordering::SeqCst);
-                let (layout, at, size) = crate::resource::title_texture(resource)?;
-                let end = at.checked_add(size).filter(|&end| at != 0 && end > at)?;
-                if let Some(ticket) = track_since(resource as usize, at, end, since) {
-                    return Some(Self { copy, layout, ticket });
-                }
-            }
-        }
-        let _mapping = crate::watch::title_memory_reading();
-        let (layout, at, size) = crate::resource::title_texture(resource)?;
-        let end = at.checked_add(size).filter(|&end| at != 0 && end > at)?;
-        let ticket = track(resource as usize, at, end);
+        let (layout, ticket) = ticket(resource as usize, || crate::resource::title_texture(resource))?;
         Some(Self { copy, layout, ticket })
     }
 
     pub(crate) fn owner(&self) -> usize { self.ticket.owner }
+}
+
+/// The ticket of a texture whose place (`place`: layout, title address,
+/// bytes) is read from our records; none if it has no place.
+///
+/// The runtime's lock on changes of mapping is taken if it is free at once.
+/// While a change holds it (the title's page mappings hold it 5 to 10 ms a
+/// call, a `CopyPageMappings` up to 170 ms in groups), the place is read
+/// without it, and the ticket kept only if no invalidation was asked for
+/// meanwhile ([`track_since`]): nothing of title memory is read here, only
+/// records. A few tries, then the lock. Run 2026-11-28 05:51: threads that
+/// record lists waited for it up to 131 ms in one call, with some 13 such
+/// textures a frame.
+fn ticket<L>(owner: usize, place: impl Fn() -> Option<(L, usize, usize)>) -> Option<(L, Arc<Ticket>)> {
+    let end_of = |at: usize, size: usize| at.checked_add(size).filter(|&end| at != 0 && end > at);
+    let now = if free() { None } else { crate::watch::title_memory_reading_now() };
+    if now.is_none() {
+        TRACKING.store(true, Ordering::SeqCst);
+        for _ in 0..4 {
+            let since = ASKED.load(Ordering::SeqCst);
+            let (layout, at, size) = place()?;
+            let end = end_of(at, size)?;
+            if let Some(ticket) = track_since(owner, at, end, since) {
+                return Some((layout, ticket));
+            }
+        }
+    }
+    let _mapping = now.unwrap_or_else(crate::watch::title_memory_reading);
+    let (layout, at, size) = place()?;
+    let end = end_of(at, size)?;
+    Some((layout, track(owner, at, end)))
 }
 
 /// The readback resources and the allocation the pixels belong to.
@@ -259,11 +273,20 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
 }
 
 /// Once the list has run, tile its texels back into the same title allocation.
+///
+/// Under the runtime's lock on changes of mapping if it is free at once;
+/// while a change holds it, as [`land_free`] does (the ticket under
+/// [`TICKETS`], the write through the kernel), and only if that cannot be
+/// done does the landing wait for the lock. The thread that lands flights,
+/// which then tells the title they are done, waited for it 102 ms of 107 in
+/// its read-backs in one stretch (run 2026-11-28 05:51), behind the title's
+/// page mappings of other memory.
 pub(crate) fn land(back: &Back) {
-    if free() && land_free(back) {
+    let now = if free() { None } else { crate::watch::title_memory_reading_now() };
+    if now.is_none() && land_free(back) {
         return;
     }
-    let _mapping = crate::watch::title_memory_reading();
+    let _mapping = now.unwrap_or_else(crate::watch::title_memory_reading);
     let _ticket_guard = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
     if !back.ticket.valid.load(Ordering::Acquire) {
         stale();
@@ -429,6 +452,37 @@ mod tests {
         assert!(ticket.valid.load(Ordering::Acquire));
         remapped(AT + 0xff0, 0x20);
         assert!(!ticket.valid.load(Ordering::Acquire));
+    }
+
+    /// A ticket is had while a change of mapping holds the runtime's lock
+    /// (no wait for it: the place is only our records), and is invalidated
+    /// by a change of its pages after it; with the lock free, as before.
+    #[test]
+    fn a_ticket_does_not_wait_for_a_change_of_mapping() {
+        const AT: usize = 0x7_7100_0000;
+        let (held, release) = (std::sync::mpsc::channel(), std::sync::mpsc::channel::<()>());
+        let changer = std::thread::spawn(move || {
+            let _changing = crate::watch::title_memory_remapping();
+            held.0.send(()).unwrap();
+            release.1.recv().unwrap();
+        });
+        held.1.recv().unwrap();
+        let started = std::time::Instant::now();
+        // (Other tests may invalidate meanwhile: tried again, as a list does.)
+        let got = (0..1000).find_map(|_| ticket(301, || Some(((), AT, 0x1000))));
+        assert!(started.elapsed() < std::time::Duration::from_secs(1), "waited for the change");
+        let ((), ticket_now) = got.expect("a ticket while the change holds the lock");
+        assert!(ticket_now.valid.load(Ordering::Acquire));
+        // The change maps the ticket's pages: invalidated.
+        remapped(AT + 0x800, 0x10);
+        assert!(!ticket_now.valid.load(Ordering::Acquire));
+        release.0.send(()).unwrap();
+        changer.join().unwrap();
+        // No place, no ticket; with the lock free, one as before.
+        assert!(ticket::<()>(302, || None).is_none());
+        let ((), after) = ticket(303, || Some(((), AT, 0x1000))).expect("a ticket with the lock free");
+        assert!(after.valid.load(Ordering::Acquire));
+        assert!(ticket(304, || Some(((), 0, 0x1000))).is_none(), "a texture at 0 has no place");
     }
 
     /// The kernel's write [`land`] uses with [`free`]: it fails, with no
