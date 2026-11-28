@@ -3379,14 +3379,14 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
     }
     // The title's buffer copies done on the CPU ([`join_cpu_copies`]): where
     // they write.
-    let copied: Vec<(usize, usize)> = next
+    let copied: Vec<(usize, usize, usize)> = next
         .iter()
         .flat_map(|l| {
             l.deferred()
                 .copies
                 .iter()
                 .filter_map(|s| match *s {
-                    Step::Copy(dst, _, len) => Some((dst, dst + len)),
+                    Step::Copy(dst, src, len) => Some((dst, src, len)),
                     _ => None,
                 })
                 .collect::<Vec<_>>()
@@ -3423,12 +3423,18 @@ fn join_cpu_copies() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_JOIN_COPIES_CPU").is_none_or(|v| v != "0"))
 }
 
-/// Whether one of `copied` (title memory a later part's copies write on the
-/// CPU) is memory the parts `ahead` give their shaders: a range they refresh
-/// or their shaders write, or memory in place, which the card reads where
-/// the title has it with no step to tell of it. Joined, their shaders would
-/// run after the copy (and after the later part's refreshes over it).
-fn copies_meet_reads(ahead: &[&HostList], copied: &[(usize, usize)]) -> bool {
+/// Whether one of `copied` (a later part's title buffer copies done on the
+/// CPU: destination, source, bytes) may not be done before the parts
+/// `ahead` run. Joined, their shaders and their textures' uploads run after
+/// the copy (and after the later part's refreshes over it), and their
+/// shaders' writes come after the copy reads its source. So a copy stays
+/// out when it writes what they read: a range they refresh, whose shaders
+/// write, or whose texture they upload; when either end is memory in place,
+/// which the card reads and writes where the title has it with no step to
+/// tell of it (a light's constants that a pass ahead writes, run a72e89b's
+/// car lights); or when either end is pages the title shows at other
+/// addresses too, which the ranges here do not follow.
+fn copies_meet_reads(ahead: &[&HostList], copied: &[(usize, usize, usize)]) -> bool {
     let mut read: Vec<(usize, usize)> = Vec::new();
     join_ranges(
         &mut read,
@@ -3436,15 +3442,25 @@ fn copies_meet_reads(ahead: &[&HostList], copied: &[(usize, usize)]) -> bool {
             l.deferred()
                 .copies
                 .iter()
-                .filter_map(|s| match *s {
-                    Step::Refresh(_, at, len) | Step::GpuWrite(_, at, len) => Some((at, at + len)),
+                .filter_map(|s| match s {
+                    &Step::Refresh(_, at, len) | &Step::GpuWrite(_, at, len) => Some((at, at + len)),
+                    Step::Texture(upload) => {
+                        let (at, len) = upload.staging.memory();
+                        Some((at, at + len))
+                    }
                     _ => None,
                 })
                 .collect::<Vec<_>>()
         }),
     );
-    copied.iter().any(|&(from, to)| {
-        touches(&read, from, to) || crate::port::in_place_at(from, to - from) || crate::shadow::placed_over(from as u64, (to - from) as u64)
+    let in_place = |at: usize, len: usize| crate::port::in_place_at(at, len) || crate::shadow::placed_over(at as u64, len as u64);
+    let shown_once = |at: usize, len: usize| crate::inplace::written_with_aliases(at, len).is_some_and(|r| r.len() == 1);
+    copied.iter().any(|&(dst, src, len)| {
+        touches(&read, dst, dst + len)
+            || in_place(dst, len)
+            || in_place(src, len)
+            || !shown_once(dst, len)
+            || !shown_once(src, len)
     })
 }
 
@@ -7798,9 +7814,6 @@ impl HostList {
                         copies += 1;
                     }
                     batch.fill();
-                    if !batch.due.is_empty() {
-                        batch.refresh_textures();
-                    }
                     batch.title_written_at(dst, len);
                     crate::port::copied(dst, src, len);
                     // Renderer port #7: into a heap's records, the rounds
@@ -7843,9 +7856,6 @@ impl HostList {
                     let free = !touches(air, p.src, p.src + p.len) && !touches(air, p.dst, p.dst + p.len);
                     batch.fill();
                     if free {
-                        if !batch.due.is_empty() {
-                            batch.refresh_textures();
-                        }
                         batch.title_written_at(p.dst, p.len);
                     }
                     if let Some(bytes) = p.prepare(free) {
@@ -8651,6 +8661,7 @@ impl Batch {
         self.textures.insert(std::sync::Arc::as_ptr(staging) as *const () as usize)
     }
 
+
     /// Before a step that writes title memory: pending refreshes are done
     /// first, and textures are checked again after it.
     fn title_written(&mut self) {
@@ -8665,12 +8676,17 @@ impl Batch {
     /// up to date ahead over it is to be again ([`targeted_flushes`]). The
     /// textures as [`Batch::title_written`] does (their set holds no ranges).
     fn title_written_at(&mut self, at: usize, len: usize) {
-        if !targeted_flushes() {
+        // The memory the write reaches: its range, and the same pages where
+        // the title shows them at other addresses too (a refresh or texture
+        // over one of those reads the bytes it writes). All of it where
+        // that is not followed.
+        let written = if targeted_flushes() { crate::inplace::written_with_aliases(at, len) } else { None };
+        let Some(written) = written else {
             self.title_written();
             return;
-        }
-        let end = at.saturating_add(len.max(1));
-        let meets = |from: usize, to: usize| from < end && at < to;
+        };
+        let meets = |from: usize, to: usize| written.iter().any(|&(lo, hi)| from < hi && lo < to);
+        // (Textures as after any title write.)
         self.refresh_textures();
         self.textures.clear();
         self.ahead.retain(|_, &mut (from, to)| !meets(from, to));

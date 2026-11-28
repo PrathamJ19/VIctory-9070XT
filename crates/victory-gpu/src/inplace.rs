@@ -414,6 +414,36 @@ pub(crate) fn shown_elsewhere(start: usize, end: usize) -> Vec<(usize, Vec<usize
     out
 }
 
+/// The title memory a write of `[at, at + len)` writes: that range and,
+/// where its 64 KiB pages are shown at other addresses too, the same bytes
+/// there. `None` where a page is shown in more views than are followed
+/// (`crate::watch::MANY_VIEWS`): the caller takes all memory as written.
+pub(crate) fn written_with_aliases(at: usize, len: usize) -> Option<Vec<(usize, usize)>> {
+    let end = at.saturating_add(len.max(1));
+    let mut out = vec![(at, end)];
+    let v = views();
+    if v.pages_twice == 0 {
+        return Some(out);
+    }
+    let first = v.views.range(..=at).next_back().filter(|(base, view)| *base + view.0 > at).map(|(base, _)| *base);
+    for (&base, &(bytes, section, offset)) in v.views.range(first.unwrap_or(at)..end) {
+        let from = at.max(base) & !(K64 - 1);
+        for page in (from..end.min(base + bytes)).step_by(K64) {
+            let Some(shown) = v.pages.get(&(section, offset + (page - base) as u64)) else {
+                continue;
+            };
+            if shown.len() > crate::watch::MANY_VIEWS {
+                return None;
+            }
+            let (lo, hi) = (at.max(page), end.min(page + K64));
+            for &other in shown.iter().filter(|&&other| other != page) {
+                out.push((other + (lo - page), other + (hi - page)));
+            }
+        }
+    }
+    Some(out)
+}
+
 /// The address of the 64 KiB page shown at `page` in every title view that
 /// shows it, `page`'s own address included; empty if `page` is not a view.
 pub(crate) fn pages_of(page: usize) -> Vec<usize> {
@@ -1883,6 +1913,33 @@ mod reserved_probe {
             mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: title.cast() });
             windows_sys::Win32::Foundation::CloseHandle(section);
         }
+    }
+}
+
+#[cfg(test)]
+mod alias_tests {
+    use super::*;
+
+    /// A write over a page the title shows at two addresses reaches both;
+    /// over a page shown once, itself alone.
+    #[test]
+    fn a_write_reaches_every_address_of_its_pages() {
+        // Addresses nothing has: only the records are asked.
+        let at = 0x7ff2_0000_0000_usize;
+        let section = 0x5eed_0001_usize;
+        super::title_memory_view(at, 2 * K64, section, 0);
+        super::title_memory_view(at + 8 * K64, K64, section, K64 as u64);
+        let mine = |got: Option<Vec<(usize, usize)>>| got.map(|mut r| {
+            r.sort_unstable();
+            r
+        });
+        assert_eq!(mine(written_with_aliases(at + 16, 32)), Some(vec![(at + 16, at + 48)]));
+        assert_eq!(
+            mine(written_with_aliases(at + K64 + 100, 8)),
+            Some(vec![(at + K64 + 100, at + K64 + 108), (at + 8 * K64 + 100, at + 8 * K64 + 108)])
+        );
+        super::views_gone(at, 2 * K64);
+        super::views_gone(at + 8 * K64, K64);
     }
 }
 

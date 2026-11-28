@@ -269,7 +269,12 @@ fork's `UP_QUEUE`, `SUBMIT_FRAMES=2`, `SUBMIT_DEPTH=128` and `PLACED_ORDER`.
   their shaders (ranges they refresh or write, memory in place) and nothing
   those parts write meets them, where 23 of 38 parts a frame were prepared
   alone, each asking the write watch, waiting for the heaps' records and
-  sending on its own.
+  sending on its own. Since run a72e89b (car lights gone): what such a copy
+  writes includes the same pages where the title shows them at other
+  addresses (all memory where a page is shown in more views than are
+  followed), and a copy joins only when neither end is memory in place or
+  pages shown elsewhere, and its destination is nothing the parts before
+  refresh, write with shaders or upload as a texture.
 - **The submitting thread's own workers** (`VICTORY_SUBMIT_THREADS=<n>`, 4
   by default; 0 shares the others): its refreshes went into the one queue
   of kept threads behind the list threads' texture refreshes and other
