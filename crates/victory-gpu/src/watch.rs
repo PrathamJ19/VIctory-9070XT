@@ -3233,7 +3233,26 @@ pub fn writing(at: usize, len: usize) {
         let _ = opened;
     }
     // A placed texture there changes with no descriptor written.
+    written_for_textures(at, len);
+}
+
+/// Tells the texture pass ([`crate::descriptor::host::remapped`]) that
+/// `[at, at + len)` is written, and the same bytes where the title shows its
+/// 64 KiB pages at other addresses too: a texture viewed through one of
+/// those changes as well, and nothing else tells of it (run 2026-11-28
+/// 10:18: 196 of 200 textures picked by index found changed only by a later
+/// look, 12-40 frames late, had all their blocks shown elsewhere).
+/// `VICTORY_ALIAS_TEXTURES=0`: the range alone, as before.
+fn written_for_textures(at: usize, len: usize) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     crate::descriptor::host::remapped(at, len);
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_ALIAS_TEXTURES").is_none_or(|v| v != "0")) {
+        return;
+    }
+    // (More views of a page than are followed: the range alone.)
+    for (from, to) in crate::inplace::written_with_aliases(at, len).into_iter().flatten().skip(1) {
+        crate::descriptor::host::remapped(from, to - from);
+    }
 }
 
 /// The kernel writes title memory `[at, at + len)` until what this returns
@@ -3263,7 +3282,7 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
             g.kernel.push((first, last));
         }
     }
-    crate::descriptor::host::remapped(at, len);
+    written_for_textures(at, len);
     KernelWrite(first, if len == 0 { first } else { last })
 }
 
