@@ -1250,6 +1250,7 @@ pub extern "system" fn XMemMapPhysicalPages(
     // the mapping call that holds them.
     // SAFETY: the title passes `n` page numbers, or null.
     let pages = (!pages.is_null()).then(|| unsafe { std::slice::from_raw_parts(pages, n) }.to_vec());
+    let _timed = MapTimed::begin(n);
     if port_on()
         && let Some(pages) = &pages
     {
@@ -1309,6 +1310,7 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
     if addresses.is_null() {
         return 0;
     }
+    let _timed = MapTimed::begin(n);
     lift_thread();
     if side_by_side() > 1 && n > 1 {
         // Read before any lock is taken, as in `XMemMapPhysicalPages`.
@@ -1346,6 +1348,7 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
 /// heap. Page by page; false if a source page is not mapped physical memory.
 pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let (to, from, len) = (to as usize, from as usize, len as usize);
+    let _timed = MapTimed::begin(len / PAGE);
     let _costed = Costed::begin(None);
     let _busy = Busy::begin();
     let mut physical = physical();
@@ -1370,6 +1373,7 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
 /// [`map_alias`] of many ranges, in order.
 pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
     let _costed = Costed::begin(None);
+    let _timed = MapTimed::begin(ranges.iter().map(|r| r.2 as usize / PAGE).sum());
     lift_thread();
     if side_by_side() <= 1 {
         return ranges.iter().all(|&(to, from, len)| map_alias(to, from, len));
@@ -1403,9 +1407,9 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
             ops.push(Op::new(to, slice.flatten()));
             at += 1;
         }
-        let wide = wide_now(ops.len());
+        let width = wide_now(ops.len());
         let _changing = victory_gpu::title_memory_remapping();
-        ok &= change(&mut physical, ops, wide);
+        ok &= change(&mut physical, ops, width);
     }
     ok
 }
@@ -1442,9 +1446,9 @@ fn scatter(wanted: &[(usize, usize)]) -> bool {
         if let Some(costed) = &mut costed {
             costed.pages = Some(ops.len());
         }
-        let wide = wide_now(ops.len());
+        let width = wide_now(ops.len());
         let _changing = victory_gpu::title_memory_remapping();
-        ok &= change(&mut physical, ops, wide);
+        ok &= change(&mut physical, ops, width);
     }
     ok
 }
@@ -1473,21 +1477,38 @@ fn wide_pages() -> usize {
 /// mapped by the caller alone past the cap, and frames that had any.
 static WIDE_PAGES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
-/// Whether a group of `pages` pages is mapped side by side ([`side_by_side`]
-/// threads): yes while the frame has mapped fewer than [`wide_pages`] that
-/// way. Otherwise counted, and said every five seconds at most.
-fn wide_now(pages: usize) -> bool {
+/// Threads that map a group past the frame's cap ([`wide_pages`]),
+/// `VICTORY_MAP_SPILL_THREADS`: 2 unless set (1: the caller alone, as
+/// 599672d had it). With 8 a burst held the address space from everybody
+/// (frames of 200-515 ms, run 2026-11-28 13:05); by the caller alone
+/// 249,342 pages of a run (14:23) went one after the other on the thread
+/// all of the title's streaming waits on, and the title's models and
+/// textures come as fast as their pages are mapped.
+fn spill_threads() -> usize {
+    static THREADS: LazyLock<usize> = LazyLock::new(|| {
+        std::env::var("VICTORY_MAP_SPILL_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2).clamp(1, 32)
+    });
+    (*THREADS).min(side_by_side())
+}
+
+/// The threads a group of `pages` pages is mapped on: [`side_by_side`]
+/// while the frame has mapped fewer than [`wide_pages`] that way, else
+/// [`spill_threads`] (counted, and said every five seconds at most).
+fn wide_now(pages: usize) -> usize {
     let cap = wide_pages() as u64;
     if cap == 0 {
-        return true;
+        MAP_TIMES[4].fetch_add(pages as u64, Ordering::Relaxed);
+        return side_by_side();
     }
     let frame = victory_gpu::frames_begun();
     if WIDE_PAGES[0].swap(frame, Ordering::Relaxed) != frame {
         WIDE_PAGES[1].store(0, Ordering::Relaxed);
     }
     if WIDE_PAGES[1].fetch_add(pages as u64, Ordering::Relaxed) < cap {
-        return true;
+        MAP_TIMES[4].fetch_add(pages as u64, Ordering::Relaxed);
+        return side_by_side();
     }
+    MAP_TIMES[5].fetch_add(pages as u64, Ordering::Relaxed);
     WIDE_PAGES[2].fetch_add(pages as u64, Ordering::Relaxed);
     WIDE_PAGES[3].fetch_add(1, Ordering::Relaxed);
     static LAST: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -1503,10 +1524,74 @@ fn wide_now(pages: usize) -> bool {
             groups = WIDE_PAGES[3].load(Ordering::Relaxed),
             frames = WIDE_PAGES[4].load(Ordering::Relaxed),
             cap,
-            "title pages mapped by the caller alone past the frame's side-by-side cap, since the start (VICTORY_MAP_WIDE_PAGES; 0: no cap)"
+            threads = spill_threads(),
+            "title pages mapped past the frame's side-by-side cap on fewer threads, since the start (VICTORY_MAP_WIDE_PAGES; 0: no cap; VICTORY_MAP_SPILL_THREADS)"
         );
     }
-    false
+    spill_threads()
+}
+
+/// Since the last line: the title's mapping calls (outermost ones: a call
+/// that makes others counts once), their pages, nanoseconds in them, the
+/// longest call's; pages of groups mapped side by side and past the cap; and
+/// when the last line was said, in milliseconds of [`MapTimed`]'s clock.
+static MAP_TIMES: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+thread_local! {
+    /// Mapping calls under way on this thread ([`MapTimed`]).
+    static MAP_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Times one of the title's mapping calls while it lives, the outermost
+/// only, and says every five seconds what they took: the thread the title
+/// streams on spends its time there ([`lean`]), so this is how fast its
+/// models and textures can come. Two clock readings a call, which takes
+/// 0.01-0.4 ms a page.
+struct MapTimed {
+    started: Option<std::time::Instant>,
+    pages: u64,
+}
+
+impl MapTimed {
+    fn begin(pages: usize) -> MapTimed {
+        let outer = MAP_DEPTH.with(|d| {
+            d.set(d.get() + 1);
+            d.get() == 1
+        });
+        MapTimed { started: outer.then(std::time::Instant::now), pages: pages as u64 }
+    }
+}
+
+impl Drop for MapTimed {
+    fn drop(&mut self) {
+        MAP_DEPTH.with(|d| d.set(d.get() - 1));
+        let Some(started) = self.started else {
+            return;
+        };
+        static CLOCK: LazyLock<std::time::Instant> = LazyLock::new(std::time::Instant::now);
+        let ns = started.elapsed().as_nanos() as u64;
+        MAP_TIMES[0].fetch_add(1, Ordering::Relaxed);
+        MAP_TIMES[1].fetch_add(self.pages, Ordering::Relaxed);
+        MAP_TIMES[2].fetch_add(ns, Ordering::Relaxed);
+        MAP_TIMES[3].fetch_max(ns, Ordering::Relaxed);
+        let now = CLOCK.elapsed().as_millis() as u64;
+        let last = MAP_TIMES[6].load(Ordering::Relaxed);
+        if now < last + 5000 || MAP_TIMES[6].compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+            return;
+        }
+        let [calls, pages, ns, longest, wide, spilled] = [0, 1, 2, 3, 4, 5].map(|i| MAP_TIMES[i].swap(0, Ordering::Relaxed));
+        let secs = ((now - last) as f64 / 1e3).max(0.001);
+        tracing::info!(
+            "the title's page mappings per second: {:.0} calls, {:.0} pages ({:.0} of them side by side, {:.0} past the frame's cap), {:.0} ms in the calls ({:.0} us a page), the longest call {:.1} ms",
+            calls as f64 / secs,
+            pages as f64 / secs,
+            wide as f64 / secs,
+            spilled as f64 / secs,
+            ns as f64 / 1e6 / secs,
+            ns as f64 / 1e3 / pages.max(1) as f64,
+            longest as f64 / 1e6
+        );
+    }
 }
 
 /// How many threads map a group of pages side by side (`VICTORY_MAP_THREADS`;
@@ -1641,11 +1726,11 @@ impl Op {
     }
 }
 
-/// Does `ops`, each of another page, side by side (`wide`; else on this
-/// thread, one after the other): first what is noted of the pages goes,
-/// then the system calls, then what is there now is noted. With
-/// [`PHYSICAL`] and the change of mapping (`title_memory_remapping`) held.
-fn change(physical: &mut Physical, mut ops: Vec<Op>, wide: bool) -> bool {
+/// Does `ops`, each of another page, on `width` threads at most (1: this
+/// one, one after the other): first what is noted of the pages goes, then
+/// the system calls, then what is there now is noted. With [`PHYSICAL`] and
+/// the change of mapping (`title_memory_remapping`) held.
+fn change(physical: &mut Physical, mut ops: Vec<Op>, width: usize) -> bool {
     // The pages whose own view goes: the GPU side is told of them once per
     // run of adjacent pages, before the system calls (each telling takes its
     // locks: the guards' alone among them, a page at a time).
@@ -1687,7 +1772,7 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>, wide: bool) -> bool {
     for (at, len) in page_runs(unmapping) {
         victory_gpu::title_memory_unmapping(at, len);
     }
-    let done = pool::all(ops, wide);
+    let done = pool::all(ops, width);
     let mut ok = true;
     let mut mapped = Vec::new();
     for (op, done) in done {
@@ -1744,9 +1829,27 @@ mod pool {
         /// Ops not done yet.
         left: AtomicUsize,
         over: (Mutex<bool>, Condvar),
+        /// Threads that may work on it at once, the caller's among them; and
+        /// those that do.
+        limit: usize,
+        working: AtomicUsize,
     }
 
     impl Batch {
+        /// Whether a helper may work on it too (fewer than [`Batch::limit`]
+        /// do); counted until [`Batch::leave`].
+        fn join(&self) -> bool {
+            if self.working.fetch_add(1, Ordering::AcqRel) < self.limit {
+                return true;
+            }
+            self.working.fetch_sub(1, Ordering::AcqRel);
+            false
+        }
+
+        fn leave(&self) {
+            self.working.fetch_sub(1, Ordering::AcqRel);
+        }
+
         /// Does ops until none is left to begin.
         fn work(&self) {
             loop {
@@ -1800,17 +1903,23 @@ mod pool {
                 }
                 continue;
             }
+            // As many as it may have work on it already: wait for the next.
+            if !batch.join() {
+                batches = pool.more.wait(batches).unwrap_or_else(|e| e.into_inner());
+                continue;
+            }
             drop(batches);
             batch.work();
+            batch.leave();
             batches = pool.batches.lock().unwrap_or_else(|e| e.into_inner());
         }
     }
 
-    /// Runs `ops`, on the pool's threads too if `wide`; each with whether the
-    /// host did it.
-    pub(super) fn all(ops: Vec<Op>, wide: bool) -> Vec<(Op, bool)> {
+    /// Runs `ops` on `width` threads at most, this one among them (1: this
+    /// one alone); each with whether the host did it.
+    pub(super) fn all(ops: Vec<Op>, width: usize) -> Vec<(Op, bool)> {
         // Waking the others takes longer than a few quick calls.
-        if !wide || ops.len() < 3 {
+        if width <= 1 || ops.len() < 3 {
             return ops
                 .into_iter()
                 .map(|op| {
@@ -1825,13 +1934,17 @@ mod pool {
             next: AtomicUsize::new(0),
             left: AtomicUsize::new(n),
             over: Default::default(),
+            limit: width,
+            // This thread.
+            working: AtomicUsize::new(1),
         });
         let pool = pool();
         pool.batches.lock().unwrap_or_else(|e| e.into_inner()).push_back(batch.clone());
-        if n > side_by_side() {
+        let helpers = width.min(n) - 1;
+        if helpers + 1 >= side_by_side() {
             pool.more.notify_all();
         } else {
-            (1..n).for_each(|_| pool.more.notify_one());
+            (0..helpers).for_each(|_| pool.more.notify_one());
         }
         batch.work();
         let mut over = batch.over.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -1848,6 +1961,35 @@ mod pool {
                 (op, done.load(Ordering::Acquire))
             })
             .collect()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// A batch takes as many threads as it may have, the caller's
+        /// among them; and every op of it is done, on one thread or on more.
+        #[test]
+        fn a_batch_is_worked_on_by_its_limit_of_threads() {
+            let batch = Batch {
+                ops: Vec::new(),
+                next: AtomicUsize::new(0),
+                left: AtomicUsize::new(0),
+                over: Default::default(),
+                limit: 2,
+                working: AtomicUsize::new(1),
+            };
+            assert!(batch.join(), "a second thread");
+            assert!(!batch.join(), "no third");
+            batch.leave();
+            assert!(batch.join(), "a second again");
+            for width in [1, 2, 8] {
+                let ops: Vec<Op> = (0..20).map(|i| Op::new(i * super::super::PAGE, None)).collect();
+                let done = all(ops, width);
+                assert_eq!(done.len(), 20);
+                assert!(done.iter().all(|(_, ok)| *ok), "width {width}");
+            }
+        }
     }
 }
 
