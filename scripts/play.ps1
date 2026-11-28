@@ -3,6 +3,8 @@
 # Without -Exe: the title in victory.toml's game_dir (Setup.bat writes it).
 # -Safe         without the newer, faster ways (the first thing to try when something is wrong)
 # -RayTracing   the title's own ray-traced indirect light: lit interiors, about a third slower
+# -SkipRt       with ray tracing off, leaves out the shaders that then only cost time
+#               (<cache_dir>\pipelines\skip-rt.txt; Setup.bat copies it in)
 # -Build        target\diag (the default, the build all measurements are of) or target\release
 # -More         other settings: -More @{VICTORY_PANEL='1'}
 # -Console      series-x (default) or series-s: the title's Series S profile (1080p, less to move each frame)
@@ -19,6 +21,7 @@ param(
     [string]$Exe,
     [switch]$Safe,
     [switch]$RayTracing,
+    [switch]$SkipRt,
     [ValidateSet('diag', 'release')][string]$Build = 'diag',
     [hashtable]$More = @{},
     [int]$Retries = 25,
@@ -56,6 +59,20 @@ if ($Safe) {
 if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' }
 if ($Fsr4K) { $settings.VICTORY_FSR_4K = $Fsr4K.ToLowerInvariant() }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
+# -SkipRt: the shaders that only cost time with ray tracing off are left out
+# (<cache_dir>\pipelines\skip-rt.txt, which Setup.bat copies in).
+if ($SkipRt -and -not $RayTracing -and -not $settings.ContainsKey('VICTORY_SKIP_PIPELINES')) {
+    $cfg = Join-Path $root 'victory.toml'
+    $cacheLine = $null
+    if (Test-Path $cfg) {
+        $cacheLine = Select-String -Path $cfg -Pattern "^\s*cache_dir\s*=\s*['""](.+)['""]" | Select-Object -First 1
+    }
+    if ($cacheLine) {
+        $skipList = Join-Path $cacheLine.Matches[0].Groups[1].Value 'pipelines\skip-rt.txt'
+        if (Test-Path $skipList) { $settings.VICTORY_SKIP_PIPELINES = "@$skipList" }
+        else { Write-Host "No $skipList (run Setup.bat); ray-tracing shaders are not skipped." }
+    }
+}
 
 $victory = Join-Path $PSScriptRoot "..\target\$Build\victory.exe"
 if (-not (Test-Path $victory)) { Write-Host "No $victory. Build it first (README.md)."; exit 1 }

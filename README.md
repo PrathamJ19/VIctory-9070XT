@@ -75,7 +75,19 @@ A:\gta666\
   gta6\                    your copy of the title
 ```
 
+## Download (no build needed)
+
+1. Download `VIctory-9070XT-<version>.zip` from
+   [Releases](https://github.com/gta6enjoyerfrfr/VIctory-9070XT/releases) and unzip it.
+2. Run **`Setup.bat`** and pick the folder with your copy of the title (and,
+   optionally, the folder with AMD's FSR 4 DLL).
+3. Run **`Play.bat`**.
+
+The zip holds the built `victory.exe` with the files below; nothing of the game.
+
 ## Build
+
+To build it yourself instead:
 
 ```powershell
 git clone https://github.com/gta6enjoyerfrfr/VIctory-9070XT victory-9070xt
@@ -94,6 +106,16 @@ Double-click **`Setup.bat`**. It asks for:
 
 It writes them to `victory.toml` in this folder. Run it again any time to change
 one. You can also edit `victory.toml` yourself (see `victory.example.toml`).
+
+It also copies the starter lists from `defaults\cache` into your cache folder
+(it never replaces ones already there):
+
+- the shaders AMD's RDNA 4 compiler crashes on (driver 32.0.32029.2010), which
+  are skipped, and the translation fix that lets most of them compile;
+- the ray-tracing shaders that only cost time with ray tracing off
+  (`Play.bat` skips them with `-SkipRt`).
+
+They hold shader hashes and our own labels only.
 
 ## How to run it
 
@@ -114,6 +136,7 @@ Without `-Exe`, `play.ps1` takes the title from `victory.toml`.
 | `-Precache` | Compiles every pipeline the title used before into the driver's cache first: minutes the first time, seconds after |
 | `-Fsr4K quality` | AMD FSR 4.1.2 upscaling (also `balanced`, `performance`). With `VICTORY_OUTPUT=2560x1440` it upscales to 1440p from 1706x960 |
 | `-RayTracing` | The title's ray-traced indirect light: lit interiors, about a third slower |
+| `-SkipRt` | With ray tracing off, leaves out the ray-tracing shaders that then only cost time |
 | `-Safe` | Leaves out the newest, faster ways; try it first when something is wrong |
 | `-More @{...}` | Any other setting, for example `-More @{VICTORY_BORDERLESS='1'}` |
 
@@ -131,7 +154,7 @@ The settings the test PC plays with (ray tracing off, renderer patches on), as
 `Play.bat` passes them:
 
 ```powershell
-scripts\play.ps1 -Console series-x -Precache -More @{
+scripts\play.ps1 -Console series-x -SkipRt -Precache -More @{
   VICTORY_PORT_CONSTANTS='1'; VICTORY_PORT_DESCRIPTORS='1'; VICTORY_PORT_CBV='1'
   VICTORY_PORT_GUARD='1'; VICTORY_PORT_JOURNAL='1'; VICTORY_PORT_WIDE='1'; VICTORY_INPLACE='2'
   VICTORY_PIPELINE_BOOK='1'; VICTORY_PORT_CONSTANTS_ORDER_RUNS='1'; VICTORY_PORT_COPIES='1'

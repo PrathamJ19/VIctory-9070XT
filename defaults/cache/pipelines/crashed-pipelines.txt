@@ -1,0 +1,7 @@
+# Shaders AMD's RDNA 4 compiler (amdxc64.dll, driver 32.0.32029.2010) crashed on; victory skips them.
+# Tested one pipeline per process by 'victory warm --again' (2026-11-27). Delete this file
+# after a driver update to try them again. Hashes only; the labels are ours.
+878933b499cfa14d	verified crash	BVH skinning
+a567b9ef845fb680	verified crash	BVH skinning
+c1eee35dbc50a9ef	verified crash	particles
+f16876929fa64f9f	verified crash	BVH skinning

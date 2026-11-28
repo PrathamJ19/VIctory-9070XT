@@ -5,7 +5,7 @@
 # Run it again any time to change a folder; the old file is kept as victory.toml.bak.
 #
 # Without questions (all optional): -GameDir, -CacheDir, -DataDir, -FidelityFxDir
-# ('' for none) and -Config (another file to write, for a test).
+# (none for none) and -Config (another file to write, for a test).
 param(
     [string]$GameDir,
     [string]$CacheDir,
@@ -117,6 +117,22 @@ if (-not $cache) {
     else { $cache = $default }
 }
 $cache = Resolve-Made $cache 'cache'
+# The starter lists (defaults\cache: the shaders AMD's RDNA 4 compiler crashes on,
+# their translation fixes, the No RT skip list) go into the cache, unless the
+# cache already has its own.
+$starters = Join-Path $root 'defaults\cache'
+$copied = 0
+if (Test-Path -LiteralPath $starters) {
+    foreach ($file in Get-ChildItem -LiteralPath $starters -Recurse -File) {
+        $rel = $file.FullName.Substring($starters.Length).TrimStart('\')
+        $to = Join-Path $cache $rel
+        if (-not (Test-Path -LiteralPath $to)) {
+            New-Item -ItemType Directory -Force -Path (Split-Path $to -Parent) | Out-Null
+            Copy-Item -LiteralPath $file.FullName -Destination $to
+            $copied++
+        }
+    }
+}
 $data = $DataDir
 if (-not $data) {
     $default = Get-Current 'data_dir'
@@ -142,6 +158,7 @@ if (-not $PSBoundParameters.ContainsKey('FidelityFxDir')) {
         $ffx = $current
     }
 }
+if ($ffx -eq 'none') { $ffx = $null }
 if ($ffx) {
     if ($ffx -match '\.dll$') { $ffx = Split-Path $ffx -Parent }
     if (Test-Path -LiteralPath (Join-Path $ffx $dllName)) {
@@ -180,7 +197,7 @@ if (Test-Path -LiteralPath $Config) { Copy-Item -LiteralPath $Config -Destinatio
 Write-Host ''
 Write-Host "Saved $Config"
 Write-Host "   the title:  $game"
-Write-Host "   cache:      $cache"
+Write-Host "   cache:      $cache ($copied starter lists copied in)"
 Write-Host "   data, logs: $data"
 if ($ffx) { Write-Host "   FSR 4:      $ffx" } else { Write-Host '   FSR 4:      not set' }
 Write-Host ''

@@ -1,0 +1,5 @@
+# Pipelines 'victory warm' saw the driver's compiler crash on (driver 32.0.32029.2010); warm skips them.
+0629334fc89d66f8cd24f4f5d4b88871 exit code: 0xc0000005
+258bc42cfd9fe641d88348fe323f2b87 exit code: 0xc0000005
+def4b5eb144cd6ba07779d7fdc30b9b6 exit code: 0xc0000005
+e55232fff55d2cfde64781ee6cf96986 exit code: 0xc0000005
