@@ -288,6 +288,20 @@ fork's `UP_QUEUE`, `SUBMIT_FRAMES=2`, `SUBMIT_DEPTH=128` and `PLACED_ORDER`.
   record on the RX 9070 XT's driver (`host::prelude_bench`: allocator reset
   0.1, list reset 1.2, eight transitions 1.0, close 0.2), some 0.5 ms a
   frame for ~200 of them: not where the submitting thread's time goes.
+- **Water read-backs wait for no change of mapping** (run 05:51: the
+  title's page mappings hold the lock on changes of mapping 5-10 ms a call,
+  `CopyPageMappings` up to 170 ms in groups; ~13 ocean read-backs a frame
+  waited for it twice each, list threads up to 131 ms in one call and the
+  landing thread, which then tells the title its submissions are done, 102
+  of 107 ms of its read-backs in one stretch). A read-back's ticket is made
+  from our records without the lock while a change holds it, and a landing
+  that finds the lock taken lands through the kernel under the tickets'
+  lock (as `VICTORY_TEXBACK_FREE=1` does, which stays off); with the lock
+  free, both as before.
+- **Streamed textures show sooner**: a texture only some of whose pages are
+  mapped was read again at most every 30 frames (two seconds at 14 fps:
+  water and road textures popping in); with a write or a mapping of it told
+  to the guard since, after 4.
 - **The submitting thread's own workers** (`VICTORY_SUBMIT_THREADS=<n>`, 4
   by default; 0 shares the others): its refreshes went into the one queue
   of kept threads behind the list threads' texture refreshes and other
