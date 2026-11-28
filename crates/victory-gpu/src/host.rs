@@ -9782,7 +9782,7 @@ impl Meter {
                          {same} looks that found no more mapped; {} slots made stale by a newer view of other memory there, \
                          {} ranges of memory mapped, unmapped or written under texture views ({} dropped), {} slots made due by them, \
                          {} made slots found unmapped and made null; {} looks left for the next frame with an upload on its way \
-                         (VICTORY_AHEAD_WAIT=1: waited for)",
+                         (VICTORY_AHEAD_WAIT=1: waited for); {} placed texture views of no memory made null (null descriptors)",
                         crate::draw::HEAP_TEXTURES_TABLED.load(Ordering::Relaxed),
                         crate::descriptor::host::TABLED_WRITES[0].load(Ordering::Relaxed),
                         crate::descriptor::host::TABLED_WRITES[1].load(Ordering::Relaxed),
@@ -9791,7 +9791,8 @@ impl Meter {
                         crate::descriptor::host::STALE[2].load(Ordering::Relaxed),
                         crate::descriptor::host::STALE[3].load(Ordering::Relaxed),
                         crate::descriptor::host::STALE[4].load(Ordering::Relaxed),
-                        crate::draw::HEAP_TEXTURES_ON_THEIR_WAY.load(Ordering::Relaxed)
+                        crate::draw::HEAP_TEXTURES_ON_THEIR_WAY.load(Ordering::Relaxed),
+                        crate::descriptor::host::NULL_PLACED_VIEWS.load(Ordering::Relaxed)
                     );
                 }
                 tracing::info!(

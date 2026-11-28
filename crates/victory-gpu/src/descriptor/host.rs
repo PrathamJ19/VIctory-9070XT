@@ -866,6 +866,10 @@ static SPANNED: [std::sync::atomic::AtomicU64; 2] = [
 /// made stale; ranges of memory noted as mapped, unmapped or written;
 /// ranges dropped because no pass took them; slots made due by such
 /// ranges; and made slots whose memory was found unmapped (made null).
+/// Placed texture views of no memory (address 0) made null slots, since
+/// the start: null descriptors of the title's ([`make`]).
+pub(crate) static NULL_PLACED_VIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub(crate) static STALE: [std::sync::atomic::AtomicU64; 5] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
@@ -4572,8 +4576,17 @@ fn make_twinned(
                 // them is lost.
                 static SAID: Mutex<std::collections::BTreeSet<u64>> = Mutex::new(std::collections::BTreeSet::new());
                 static TIMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                let times = TIMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                 let at = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                // A view of no memory (address 0): a null descriptor, which
+                // the console reads as zeros and whose writes it drops too
+                // (run 2026-11-28 13:05: all twelve said were of address 0,
+                // in compressed formats a shader cannot write). The slot is
+                // made null, as it was, and nothing is said.
+                if at == 0 {
+                    NULL_PLACED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return None;
+                }
+                let times = TIMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                 let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
                 if (said.len() < 64 && said.insert(at)) || times.is_power_of_two() {
                     tracing::warn!(
