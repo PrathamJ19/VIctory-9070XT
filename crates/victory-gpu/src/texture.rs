@@ -102,6 +102,9 @@ struct Last {
     asked: u64,
     /// The frame a partly mapped texture was last read in.
     partial: Option<u64>,
+    /// The guard saw a write or a mapping of it since that read, too soon
+    /// to read it again then ([`partial_due`]).
+    partial_told: bool,
     /// Until this frame a guarded texture is hashed at every check: its
     /// first checks, and after the hash found a change the guard had not
     /// seen ([`hot_textures`]). 0: not checked under the guard yet.
@@ -111,6 +114,21 @@ struct Last {
 /// Frames a guarded texture is hashed at every check from its first check,
 /// and after the hash found a change the guard did not see.
 const HOT_FRAMES: u64 = 64;
+
+/// Frames between reads of a partly mapped texture: [`PARTIAL_TOLD`] when
+/// the guard was told of a write or a mapping of its memory since the last
+/// read, else [`PARTIAL_BLIND`]. Reading around the pages that are not
+/// there is slow, and only a write or a mapping brings new bytes; 30 frames
+/// for all was two seconds at 14 fps between a mip streaming in and its
+/// showing (water and road textures popping in, run 2026-11-28 05:51).
+const PARTIAL_BLIND: u64 = 30;
+const PARTIAL_TOLD: u64 = 4;
+
+/// Whether a partly mapped texture read in frame `read` (`None`: never) is
+/// read again in frame `frame` ([`PARTIAL_TOLD`], [`PARTIAL_BLIND`]).
+fn partial_due(read: Option<u64>, frame: u64, told: bool) -> bool {
+    read.is_none_or(|at| frame >= at + if told { PARTIAL_TOLD } else { PARTIAL_BLIND })
+}
 
 /// Whether a guarded texture whose memory the hash found changed although
 /// the guard saw no write is hashed at every check for a while
@@ -1270,12 +1288,16 @@ impl Staging {
         static GUARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         // The guard saw no write: a change the hash finds came another way.
         let mut blind = false;
+        // The guard saw a write or a mapping since the last asking
+        // ([`partial_due`]).
+        let mut told = false;
         if !alone
             && *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
             && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, true))
         {
             const HASH_EVERY: u64 = 8;
             let unwritten = last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked);
+            told = !unwritten;
             last.asked = now;
             let frame = crate::frame::current();
             let turn = frame
@@ -1287,10 +1309,13 @@ impl Staging {
                 last.hot_until = frame + HOT_FRAMES;
             }
             let hot = hot_textures() && frame < last.hot_until;
-            if unwritten && !turn && !hot {
+            // (A partly mapped one told of earlier, when it is due.)
+            let told_earlier = last.partial_told && partial_due(last.partial, frame, true);
+            if unwritten && !turn && !hot && !told_earlier {
                 return 0;
             }
-            blind = unwritten;
+            // (A write told of earlier is not one the guard missed.)
+            blind = unwritten && !told_earlier;
         }
         // A change the guard did not see: hashed at every check for a while.
         let found_blind = |last: &mut Last| {
@@ -1322,13 +1347,18 @@ impl Staging {
             // there, the usual state while it streams in. Read through the
             // copy, which stands unmapped pages (zeros), and upload what
             // is there; nothing at all mapped changes nothing.
-            // shortcut: read again at most every 30 frames (reading around
-            // unmapped pages is slow, and nothing tells us when pages
-            // arrive): a mip that streams in shows up to 30 frames late.
+            // Read again after a few frames if the guard saw a write or a
+            // mapping of its memory, else at most every 30 frames (reading
+            // around unmapped pages is slow): [`partial_due`].
             let frame = crate::frame::current();
-            if last.partial.is_some_and(|at| frame < at + 30) {
+            let told = told || last.partial_told;
+            if !partial_due(last.partial, frame, told) {
+                // A write seen too soon after the last read is kept for a
+                // check when it is due.
+                last.partial_told = told;
                 return 0;
             }
+            last.partial_told = false;
             last.partial = Some(frame);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
@@ -1354,6 +1384,8 @@ impl Staging {
             }
             return size;
         }
+        // All mapped now: what was kept for a partly mapped read is done.
+        last.partial_told = false;
         if through_copy() {
             return with_title(self.memory, size, |tiled| {
                 let hash = digest(tiled);
@@ -1945,6 +1977,24 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     });
     map.insert(resource as usize, s.clone());
     Some(s)
+}
+
+#[cfg(test)]
+mod partial_tests {
+    use super::{PARTIAL_BLIND, PARTIAL_TOLD, partial_due};
+
+    /// A partly mapped texture is read at once the first time; again after
+    /// a few frames when a write or a mapping of it was told, else after
+    /// 30.
+    #[test]
+    fn a_partly_mapped_texture_is_read_again_soon_after_a_write() {
+        assert!(partial_due(None, 7, false) && partial_due(None, 7, true));
+        assert!(!partial_due(Some(100), 100 + PARTIAL_TOLD - 1, true));
+        assert!(partial_due(Some(100), 100 + PARTIAL_TOLD, true));
+        assert!(!partial_due(Some(100), 100 + PARTIAL_TOLD, false));
+        assert!(!partial_due(Some(100), 100 + PARTIAL_BLIND - 1, false));
+        assert!(partial_due(Some(100), 100 + PARTIAL_BLIND, false));
+    }
 }
 
 #[cfg(test)]
