@@ -336,6 +336,19 @@ fork's `UP_QUEUE`, `SUBMIT_FRAMES=2`, `SUBMIT_DEPTH=128` and `PLACED_ORDER`.
   own (`VICTORY_LOOK_THREADS`; `VICTORY_TEXTURE_LOOKS_AHEAD=0`: on the
   recording thread); what is recorded into the list (states, uploads)
   stays on the recording thread.
+- **At most 256 pages a frame mapped side by side**
+  (`VICTORY_MAP_WIDE_PAGES`; 0: no cap): arriving in a new part of the
+  city, 8 threads mapping thousands of pages at once held the process's
+  address space, and frames took 200-515 ms (run 13:05). Past the cap the
+  frame's pages are mapped by the calling thread alone; how many is said
+  every five seconds.
+- **Compute pipelines handed over in pieces**
+  (`DeserializeComputePipelineStateX`, device 0x218; the GDK's
+  `d3d12_xs.h`): their packet, metadata, GFX10 code and program metadata
+  are FSPX's entries, so they are made as the AMD upscaler's are. The
+  graphics method (0x1c8) still fails. `VICTORY_DESERIALIZE_COMPUTE=0`:
+  both fail, as before. Placed texture views of no memory (address 0) are
+  null descriptors and no longer warned about.
 - **The submitting thread's own workers** (`VICTORY_SUBMIT_THREADS=<n>`, 4
   by default; 0 shares the others): its refreshes went into the one queue
   of kept threads behind the list threads' texture refreshes and other
