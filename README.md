@@ -56,7 +56,10 @@ card (about 40 ms of work a frame). The 16 GB card's memory is the next one.
 - 64 GB of RAM
 - Rust (the toolchain is pinned by `rust-toolchain.toml`) and the MSVC build tools
 - Your own dump of the title
-- Optional, for FSR 4: `amd_fidelityfx_upscaler_dx12.dll` from AMD's FidelityFX SDK
+- Optional, for FSR 4: `amd_fidelityfx_upscaler_dx12.dll` (FSR 4.1.2) from AMD's
+  [FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK).
+  It is not in this repository: it is AMD's own file, under AMD's license, and
+  about 58 MB.
 
 ## Folder layout
 
@@ -77,18 +80,34 @@ A:\gta666\
 ```powershell
 git clone https://github.com/gta6enjoyerfrfr/VIctory-9070XT victory-9070xt
 cd victory-9070xt
-copy victory.example.toml victory.toml
 cargo build --locked --profile diag -p victory --features diagnostics
 ```
 
-Then set your folders in `victory.toml` (`game_dir`, `cache_dir`, `data_dir` and,
-for FSR 4, `fidelityfx_dir`).
+## Set your folders
+
+Double-click **`Setup.bat`**. It asks for:
+
+1. your copy of the title (the folder with `game_scarlett_master.exe`),
+2. where VIctory keeps its cache (default: `victory-9070xt-cache` next to this folder),
+3. where the title's saves, settings and the logs go (default: `victory-9070xt-data`),
+4. optionally, the folder with AMD's FSR 4 DLL.
+
+It writes them to `victory.toml` in this folder. Run it again any time to change
+one. You can also edit `victory.toml` yourself (see `victory.example.toml`).
 
 ## How to run it
 
+Double-click **`Play.bat`**. It starts the title with the settings the test PC
+plays with (below). Open it in Notepad to change `VICTORY_OUTPUT` to your
+screen: `1920x1080`, `2560x1440` or `3840x2160`.
+
+Or start it from PowerShell, with your own options:
+
 ```powershell
-scripts\play.ps1 -Exe <path of your copy's executable> -Console series-x -Precache
+scripts\play.ps1 -Console series-x -Precache
 ```
+
+Without `-Exe`, `play.ps1` takes the title from `victory.toml`.
 
 | Option | What it does |
 |---|---|
@@ -108,10 +127,11 @@ Settings worth knowing (pass them with `-More`):
 | `VICTORY_BORDERLESS='1'` | Borderless fullscreen, which AMD Fluid Motion Frames needs |
 | `VICTORY_PRESENT_TEARING='1'` | Frames go out when ready, for a FreeSync display |
 
-The settings the test PC plays with (ray tracing off, renderer patches on):
+The settings the test PC plays with (ray tracing off, renderer patches on), as
+`Play.bat` passes them:
 
 ```powershell
-scripts\play.ps1 -Exe <path of your copy's executable> -Console series-x -Precache -More @{
+scripts\play.ps1 -Console series-x -Precache -More @{
   VICTORY_PORT_CONSTANTS='1'; VICTORY_PORT_DESCRIPTORS='1'; VICTORY_PORT_CBV='1'
   VICTORY_PORT_GUARD='1'; VICTORY_PORT_JOURNAL='1'; VICTORY_PORT_WIDE='1'; VICTORY_INPLACE='2'
   VICTORY_PIPELINE_BOOK='1'; VICTORY_PORT_CONSTANTS_ORDER_RUNS='1'; VICTORY_PORT_COPIES='1'

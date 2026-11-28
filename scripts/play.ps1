@@ -1,5 +1,6 @@
 # Starts the title with the settings this fork is played with (README.md, "How to run it").
-#   scripts\play.ps1 -Exe <path of your own copy's executable>
+#   scripts\play.ps1 [-Exe <path of your own copy's executable>]
+# Without -Exe: the title in victory.toml's game_dir (Setup.bat writes it).
 # -Safe         without the newer, faster ways (the first thing to try when something is wrong)
 # -RayTracing   the title's own ray-traced indirect light: lit interiors, about a third slower
 # -Build        target\diag (the default, the build all measurements are of) or target\release
@@ -15,7 +16,7 @@
 # -Retries      starts again this often (default 25) when the driver's compiler crashed on a pipeline
 # Run it from a normal window, not as administrator: the driver then keeps its shader cache elsewhere.
 param(
-    [Parameter(Mandatory)][string]$Exe,
+    [string]$Exe,
     [switch]$Safe,
     [switch]$RayTracing,
     [ValidateSet('diag', 'release')][string]$Build = 'diag',
@@ -27,6 +28,20 @@ param(
     [switch]$PrecacheOnly,
     [string[]]$WarmArgs = @()
 )
+# victory reads victory.toml from the folder it starts in: this repository's.
+# (An -Exe given relative to where this was started is made whole first.)
+if ($Exe -and (Test-Path $Exe)) { $Exe = (Resolve-Path $Exe).Path }
+$root = Split-Path $PSScriptRoot -Parent
+Set-Location -LiteralPath $root
+if (-not $Exe) {
+    $config = Join-Path $root 'victory.toml'
+    $gameLine = $null
+    if (Test-Path $config) {
+        $gameLine = Select-String -Path $config -Pattern "^\s*game_dir\s*=\s*['""](.+)['""]" | Select-Object -First 1
+    }
+    if (-not $gameLine) { Write-Host 'No game folder set. Run Setup.bat first, or pass -Exe.'; exit 1 }
+    $Exe = Join-Path $gameLine.Matches[0].Groups[1].Value 'game_scarlett_master.exe'
+}
 $settings = @{
     VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_RELAY = '2'; VICTORY_WIDE_BACK = '1'; VICTORY_CARD_REHASH_RUNS = '1'
     VICTORY_JOIN_COPIES = '1'; VICTORY_INDIRECT_WINDOW = '1'; VICTORY_RELAY_COPY = '1'; VICTORY_CARD_STEPS = '2'
