@@ -1403,8 +1403,9 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
             ops.push(Op::new(to, slice.flatten()));
             at += 1;
         }
+        let wide = wide_now(ops.len());
         let _changing = victory_gpu::title_memory_remapping();
-        ok &= change(&mut physical, ops);
+        ok &= change(&mut physical, ops, wide);
     }
     ok
 }
@@ -1441,14 +1442,72 @@ fn scatter(wanted: &[(usize, usize)]) -> bool {
         if let Some(costed) = &mut costed {
             costed.pages = Some(ops.len());
         }
+        let wide = wide_now(ops.len());
         let _changing = victory_gpu::title_memory_remapping();
-        ok &= change(&mut physical, ops);
+        ok &= change(&mut physical, ops, wide);
     }
     ok
 }
 
 /// Pages changed under the locks at once.
 const GROUP: usize = 64;
+
+/// Pages mapped side by side in one frame at most (`VICTORY_MAP_WIDE_PAGES`;
+/// 256 unless set, 0: no cap); past it, the frame's groups are mapped by the
+/// caller alone, a page after the other ([`wide_now`]). Arriving in a new
+/// part of the city the title maps thousands of pages in a second or two:
+/// on 8 threads at once the system calls held the process's address space
+/// for the others, whose kernel askings about title memory took up to 376
+/// ms a frame and the frames 200-515 ms (run 2026-11-28 13:05; with one
+/// thread they never went past 73 ms, through bursts of 8,906 views). A
+/// frame of the title's usual streaming maps far fewer.
+fn wide_pages() -> usize {
+    static PAGES: LazyLock<usize> = LazyLock::new(|| {
+        std::env::var("VICTORY_MAP_WIDE_PAGES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(256)
+    });
+    *PAGES
+}
+
+/// Of the frame under way ([`victory_gpu::frames_begun`]): its number, and
+/// the pages mapped side by side in it. Since the start: pages and groups
+/// mapped by the caller alone past the cap, and frames that had any.
+static WIDE_PAGES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// Whether a group of `pages` pages is mapped side by side ([`side_by_side`]
+/// threads): yes while the frame has mapped fewer than [`wide_pages`] that
+/// way. Otherwise counted, and said every five seconds at most.
+fn wide_now(pages: usize) -> bool {
+    let cap = wide_pages() as u64;
+    if cap == 0 {
+        return true;
+    }
+    let frame = victory_gpu::frames_begun();
+    if WIDE_PAGES[0].swap(frame, Ordering::Relaxed) != frame {
+        WIDE_PAGES[1].store(0, Ordering::Relaxed);
+    }
+    if WIDE_PAGES[1].fetch_add(pages as u64, Ordering::Relaxed) < cap {
+        return true;
+    }
+    WIDE_PAGES[2].fetch_add(pages as u64, Ordering::Relaxed);
+    WIDE_PAGES[3].fetch_add(1, Ordering::Relaxed);
+    static LAST: AtomicU64 = AtomicU64::new(u64::MAX);
+    if LAST.swap(frame, Ordering::Relaxed) != frame {
+        WIDE_PAGES[4].fetch_add(1, Ordering::Relaxed);
+    }
+    static SAID: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if said.is_none_or(|at| at.elapsed() >= std::time::Duration::from_secs(5)) {
+        *said = Some(std::time::Instant::now());
+        tracing::info!(
+            pages = WIDE_PAGES[2].load(Ordering::Relaxed),
+            groups = WIDE_PAGES[3].load(Ordering::Relaxed),
+            frames = WIDE_PAGES[4].load(Ordering::Relaxed),
+            cap,
+            "title pages mapped by the caller alone past the frame's side-by-side cap, since the start (VICTORY_MAP_WIDE_PAGES; 0: no cap)"
+        );
+    }
+    false
+}
 
 /// How many threads map a group of pages side by side (`VICTORY_MAP_THREADS`;
 /// 8 unless set; 1: the caller alone, a page after the other; `auto`: 1 while
@@ -1582,11 +1641,11 @@ impl Op {
     }
 }
 
-/// Does `ops`, each of another page, side by side: first what is noted of
-/// the pages goes, then the system calls, then what is there now is noted.
-/// With [`PHYSICAL`] and the change of mapping (`title_memory_remapping`)
-/// held.
-fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
+/// Does `ops`, each of another page, side by side (`wide`; else on this
+/// thread, one after the other): first what is noted of the pages goes,
+/// then the system calls, then what is there now is noted. With
+/// [`PHYSICAL`] and the change of mapping (`title_memory_remapping`) held.
+fn change(physical: &mut Physical, mut ops: Vec<Op>, wide: bool) -> bool {
     // The pages whose own view goes: the GPU side is told of them once per
     // run of adjacent pages, before the system calls (each telling takes its
     // locks: the guards' alone among them, a page at a time).
@@ -1628,7 +1687,7 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
     for (at, len) in page_runs(unmapping) {
         victory_gpu::title_memory_unmapping(at, len);
     }
-    let done = pool::all(ops);
+    let done = pool::all(ops, wide);
     let mut ok = true;
     let mut mapped = Vec::new();
     for (op, done) in done {
@@ -1747,10 +1806,11 @@ mod pool {
         }
     }
 
-    /// Runs `ops`; each with whether the host did it.
-    pub(super) fn all(ops: Vec<Op>) -> Vec<(Op, bool)> {
+    /// Runs `ops`, on the pool's threads too if `wide`; each with whether the
+    /// host did it.
+    pub(super) fn all(ops: Vec<Op>, wide: bool) -> Vec<(Op, bool)> {
         // Waking the others takes longer than a few quick calls.
-        if ops.len() < 3 {
+        if !wide || ops.len() < 3 {
             return ops
                 .into_iter()
                 .map(|op| {
