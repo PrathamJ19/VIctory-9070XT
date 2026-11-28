@@ -340,15 +340,20 @@ pub(crate) fn each_under(count: usize, f: &(dyn Fn(usize) + Sync)) {
 }
 
 /// Calls `f` with every number below `count`, on this thread and on threads
-/// kept for making descriptors (`VICTORY_VIEW_THREADS`, 4 with this one, 6 for records; 1:
+/// kept for making descriptors (`VICTORY_VIEW_THREADS`, 8 with this one, 6 for records; 1:
 /// on this one alone). Those for `records`, the heaps' records copied as
 /// bytes, are others than those for the views picked by index: submissions
 /// wait for the first, lists for the second, and each kept the other waiting.
+/// The views picked by index had 4: the pass looks at 30,000-70,000 slots a
+/// frame in busy streets (the title writes some 25,000-55,000 new buffer
+/// views a frame), 13.7 ms a frame at the median and 19.9 at nine tenths,
+/// which the list that ran it waited for at its close (run 2026-11-28
+/// 10:50), while the 5950X had cores to spare.
 pub(crate) fn each_view(records: bool, count: usize, f: &(dyn Fn(usize) + Sync)) {
     static POOLS: [OnceLock<&'static Pool>; 2] = [const { OnceLock::new() }; 2];
     POOLS[usize::from(records)]
         .get_or_init(|| {
-            let threads = std::env::var("VICTORY_VIEW_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(if records { 6usize } else { 4 });
+            let threads = std::env::var("VICTORY_VIEW_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(if records { 6usize } else { 8 });
             Pool::new(if records { "victory-records" } else { "victory-views" }, threads.clamp(1, 16))
         })
         .each(count, f);
