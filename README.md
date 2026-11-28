@@ -328,6 +328,9 @@ fork's `UP_QUEUE`, `SUBMIT_FRAMES=2`, `SUBMIT_DEPTH=128` and `PLACED_ORDER`.
   waits; `VICTORY_AHEAD_WAIT=1` waits as before). The buffer views picked
   by index stay on 4 threads (`VICTORY_VIEW_THREADS`): on 8 the pass beside
   the recording took 37 ms at nine tenths against 23, and up to 92 ms once.
+  Their host copies are found once a pass for each range their views ask
+  about, not once per slot behind the copies' locks
+  (`VICTORY_HEAP_FIND_ONCE=0`: per slot).
 - **The submitting thread's own workers** (`VICTORY_SUBMIT_THREADS=<n>`, 4
   by default; 0 shares the others): its refreshes went into the one queue
   of kept threads behind the list threads' texture refreshes and other
