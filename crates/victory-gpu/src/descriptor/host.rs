@@ -3729,21 +3729,56 @@ fn view_extent() -> bool {
 /// buffer object. The slot then showed a copy nothing brought up to date,
 /// and what shaders wrote through it was looked for in the other copy.
 pub(crate) fn buffer_copy(view: &View) -> Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> {
+    buffer_ask(view)?.copy(crate::shadow::find)
+}
+
+/// What [`buffer_copy`] asks of the host copies for a buffer view, worked
+/// out from the view alone (no lock of the copies' is taken): the range the
+/// copy is found by first (the view's buffer, [`buffer_extent`], where the
+/// view begins inside it), the range the view reads (by which the copy is
+/// found otherwise), and its elements.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BufferAsk {
+    extent: Option<(u64, u64)>,
+    address: u64,
+    len: u64,
+    elements: Option<(u32, bool, u32)>,
+}
+
+/// [`BufferAsk`] of `view`; `None` for other views and empty ranges.
+pub(crate) fn buffer_ask(view: &View) -> Option<BufferAsk> {
     let (address, len) = buffer_range(view)?;
     if len == 0 {
         return None;
     }
-    if view_extent()
-        && let Some((base, width)) = buffer_extent(view)
-        // (The console is lax: a view may begin past its buffer's end.)
-        && address >= base
-        && address - base < width.max(1)
-        && let Some(shadow) = crate::shadow::find(base, width)
-    {
-        return Some((view_home(shadow, address, len, view_elements(view)?), address, len));
+    // (The console is lax: a view may begin past its buffer's end.)
+    let extent = if view_extent() {
+        buffer_extent(view).filter(|&(base, width)| address >= base && address - base < width.max(1))
+    } else {
+        None
+    };
+    Some(BufferAsk { extent, address, len, elements: view_elements(view) })
+}
+
+impl BufferAsk {
+    /// The range [`BufferAsk::copy`] asks `find` about first: of the views of
+    /// one buffer, the same for all.
+    pub(crate) fn first(&self) -> (u64, u64) {
+        self.extent.unwrap_or((self.address, self.len))
     }
-    let shadow = crate::shadow::find(address, len)?;
-    Some((view_home(shadow, address, len, view_elements(view)?), address, len))
+
+    /// [`buffer_copy`]: the host copy, with `find` asked as
+    /// [`crate::shadow::find`] is, and the range the view reads.
+    pub(crate) fn copy(
+        &self,
+        mut find: impl FnMut(u64, u64) -> Option<std::sync::Arc<crate::shadow::Shadow>>,
+    ) -> Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> {
+        let shadow = match self.extent.and_then(|(base, width)| find(base, width)) {
+            Some(shadow) => shadow,
+            None => find(self.address, self.len)?,
+        };
+        Some((view_home(shadow, self.address, self.len, self.elements?), self.address, self.len))
+    }
 }
 
 /// [`buffer_range`] of an unordered access view of memory at `base`.
@@ -5609,6 +5644,15 @@ mod tests {
         for (off, raw) in [(16, true), (32, false)] {
             let v = view(start + off, raw);
             let (copy, ..) = buffer_copy(&v).unwrap();
+            // Asked once for the pass and answered from that (the heap pass's
+            // `heap_buffer_answers`): the same copy and range.
+            let ask = buffer_ask(&v).unwrap();
+            let first = ask.first();
+            let answer = crate::shadow::find(first.0, first.1);
+            let answered = ask.copy(|at, len| if (at, len) == first { answer.clone() } else { crate::shadow::find(at, len) });
+            let (memo, at, len) = answered.unwrap();
+            assert!(std::sync::Arc::ptr_eq(&memo, &copy), "the answer given once is the copy");
+            assert_eq!(Some((at, len)), buffer_copy(&v).map(|(_, at, len)| (at, len)));
             assert_ne!(copy.span().0, start + off, "its buffer's copy");
             // SAFETY: a live buffer.
             assert_eq!(width(&v), unsafe { copy.buffer.GetDesc() }.Width);
