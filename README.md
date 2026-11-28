@@ -315,12 +315,12 @@ fork's `UP_QUEUE`, `SUBMIT_FRAMES=2`, `SUBMIT_DEPTH=128` and `PLACED_ORDER`.
   page guarded together, those turns found no change the guard missed in a
   whole run, while hashing ~30 MB of unchanged textures a frame on the list
   and submitting threads.
-- **Page mappings stay on one thread** (`scripts/play.ps1` sets
-  `VICTORY_MAP_THREADS=1`). With 8 (run 11:50) the title's
-  `CopyPageMappings` calls were shorter (at most 42 ms in the timelines
-  against 90-133), but frames were not faster. A group mapped side by side
-  tells the GPU side of its pages once per run of adjacent ones, not page
-  by page.
+- **Page mappings on 8 threads** (`scripts/play.ps1` sets
+  `VICTORY_MAP_THREADS=8`; the views pool stays at 4). With 8 (run 11:50)
+  the title's `CopyPageMappings` calls took at most 42 ms in the timelines
+  against 90-133 on one thread; that run's slower frames came with the
+  views pool at 8 as well. A group mapped side by side tells the GPU side
+  of its pages once per run of adjacent ones, not page by page.
 - **The pass over the heap's views waits less**: a texture slot whose
   upload is on its way on the copy queue, and which shows its new view
   only after an upload, waits for the next frame instead of holding the
