@@ -5,7 +5,8 @@
 # -Build        target\diag (the default, the build all measurements are of) or target\release
 # -More         other settings: -More @{VICTORY_PANEL='1'}
 # -Console      series-x (default) or series-s: the title's Series S profile (1080p, less to move each frame)
-# -Fsr4K        PC FidelityFX 4.1.2 at 3840x2160 (quality, balanced or performance; Series X only)
+# -Fsr4K        PC FidelityFX 4.1.2 (FSR 4) upscaling to 3840x2160, or to VICTORY_OUTPUT's size when
+#               -More sets it (quality, balanced or performance; Series X only)
 # -Precache     first compiles the host pipelines of every pipeline the title ever created
 #               (VICTORY_PIPELINE_BOOK writes them down) into the driver's shader cache, with
 #               this run's settings: all of them once (minutes), then only new ones (seconds)

@@ -216,6 +216,15 @@ fork's `UP_QUEUE`, `SUBMIT_FRAMES=2`, `SUBMIT_DEPTH=128` and `PLACED_ORDER`.
   which AMD Fluid Motion Frames (Adrenalin's driver frame generation) needs.
   Off by default; `Run VIctory 9070XT (No RT, frame gen).bat` is No RT with it.
   The title's own FSR frame generation stays refused (only the upscaler runs).
+- `-Fsr4K` (PC FSR 4.1.2) now keeps `VICTORY_OUTPUT`: with 2560x1440 FSR
+  upscales to 1440p (quality from 1706x960, balanced 1505x847, performance
+  1280x720) instead of to 4K shown shrunk. `VICTORY_RENDER_SCALE`,
+  `VICTORY_FFX_SCALE` and `VICTORY_UPSCALER` are left out with it (FSR's
+  preset sets the scale, in the same places). `Run VIctory 9070XT (No RT,
+  FSR 4).bat` is No RT with `-Fsr4K quality`.
+- No RT draws at render scale 0.85: at 1.0 every run went over the card's
+  budget (14.0 GB in use of 13.3; textures waited 1,815 times in one run);
+  at 0.85 one run stayed at 11.7 GB of 12.8.
 
 ### The ordering's cost, port 2's copies, copies for DDR4 (2026-11-27 evening)
 

@@ -290,13 +290,13 @@ pub unsafe fn write(base: usize, size: usize, site: &Site, code: &[u8]) -> Patch
 }
 
 /// Applies what the switches ask for; a line each in the log and on
-/// standard output.
+/// standard output. Without `scales` (PC FSR) only the output size.
 ///
 /// # Safety
 /// The image of `size` bytes at `base` stays mapped and no thread runs its
 /// code yet.
 #[cfg(windows)]
-pub unsafe fn apply_asked(base: usize, size: usize) {
+pub unsafe fn apply_asked(base: usize, size: usize, scales: bool) {
     let mut asked: Vec<(&Site, Vec<u8>, String)> = Vec::new();
     if let Some((w, h)) = asked_output() {
         asked.push((&OUTPUT, output_code(w, h), format!("{w}x{h}")));
@@ -304,13 +304,23 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
             asked.push((&POOL_CHECK, pool_check_code(), format!("{w}x{h}")));
         }
     }
-    if let Some(s) = asked_render_scale() {
+    // PC FSR (`VICTORY_FSR_4K`) changes the picker and FidelityFX's scale
+    // itself, before the image is loaded; the own upscaler's scale is not
+    // used then.
+    if !scales {
+        if std::env::var_os("VICTORY_RENDER_SCALE").is_some()
+            || std::env::var_os("VICTORY_FFX_SCALE").is_some()
+            || std::env::var_os("VICTORY_UPSCALER").is_some()
+        {
+            tracing::info!("resolution: VICTORY_RENDER_SCALE, VICTORY_FFX_SCALE and VICTORY_UPSCALER left out: FSR's preset sets the scale");
+        }
+    } else if let Some(s) = asked_render_scale() {
         asked.push((&OWN_SCALE, own_scale_code(s), format!("{s}")));
     }
-    if let Some(s) = asked_ffx_scale() {
+    if let Some(s) = asked_ffx_scale().filter(|_| scales) {
         asked.push((&FFX_SCALE, ffx_scale_code(s), format!("{s}")));
     }
-    if let Some(kind) = asked_upscaler() {
+    if let Some(kind) = asked_upscaler().filter(|_| scales) {
         asked.push((&PICKER, picker_code(kind), format!("returns {kind}")));
     }
     for (site, code, value) in asked {

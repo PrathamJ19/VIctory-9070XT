@@ -1,4 +1,7 @@
-//! Series X SDR 4K profiles for the title's PC FidelityFX dispatch.
+//! Series X SDR profiles for the title's PC FidelityFX dispatch (FSR 4.1.2):
+//! the title's own 4K output, or the size `VICTORY_OUTPUT` asks for (its
+//! output patch, `victory_loader::resolution`, applies with FSR too). FSR
+//! renders at the preset's share of that output and upscales to it.
 use anyhow::{Context, Result, ensure};
 use victory_loader::PreparedImage;
 
@@ -61,8 +64,8 @@ impl FsrPreset {
         }
     }
 
-    pub(super) fn render_size(self) -> [u32; 2] {
-        [3840.0, 2160.0].map(|size| (size * self.render_scale()) as u32)
+    pub(super) fn render_size(self, output: [u32; 2]) -> [u32; 2] {
+        output.map(|size| (size as f32 * self.render_scale()) as u32)
     }
 }
 
@@ -130,13 +133,14 @@ pub(super) fn prepare_fsr_4k(image: &mut PreparedImage, preset: FsrPreset) -> Re
         let displacement = local_scale as i32 - (QUALITY_LOAD as i32 + 8);
         *field::<4>(image, QUALITY_LOAD + 4)? = displacement.to_le_bytes();
     }
+    let output = victory_loader::resolution::asked_output().map_or([3840, 2160], |(w, h)| [w, h]);
     tracing::info!(
         renderer = 7,
         preset = preset.name(),
         quality = preset.mode(),
-        expected_render = ?preset.render_size(),
-        output = ?[3840, 2160],
-        "Selected Series X FSR with the stock 4K frontend"
+        expected_render = ?preset.render_size(output),
+        ?output,
+        "Selected Series X FSR (PC FidelityFX 4.1.2)"
     );
     Ok(())
 }
@@ -157,6 +161,14 @@ fn field<const N: usize>(image: &mut PreparedImage, rva: u32) -> Result<&mut [u8
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fsr_renders_at_the_preset_s_share_of_the_output() {
+        assert_eq!(FsrPreset::Quality.render_size([2560, 1440]), [1706, 960]);
+        assert_eq!(FsrPreset::Balanced.render_size([2560, 1440]), [1505, 847]);
+        assert_eq!(FsrPreset::Performance.render_size([2560, 1440]), [1280, 720]);
+        assert_eq!(FsrPreset::Performance.render_size([3840, 2160]), [1920, 1080]);
+    }
 
     #[test]
     fn fsr_presets_leave_the_stock_scanout_and_settings_viewport() {
@@ -184,7 +196,7 @@ mod tests {
                 *field::<4>(&mut image, 0x028e_f69b).unwrap(),
                 u32::from(preset.mode()).to_le_bytes()
             );
-            assert_eq!(preset.render_size(), size);
+            assert_eq!(preset.render_size([3840, 2160]), size);
             let disp = i32::from_le_bytes(*field::<4>(&mut image, 0x028e_f6b6).unwrap());
             let reference = 0x028e_f6ba_u32.wrapping_add_signed(disp);
             let scale = f32::from_le_bytes(*field::<4>(&mut image, reference).unwrap());
