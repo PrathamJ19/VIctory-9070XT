@@ -226,8 +226,12 @@ fork's `UP_QUEUE`, `SUBMIT_FRAMES=2`, `SUBMIT_DEPTH=128` and `PLACED_ORDER`.
 - `VICTORY_PORT_COPIES=1` (upstream 4da7c0b, 8eaf2dc, 4aeb6d0): the title's
   own table copies into its view heap mark their slots, so fewer slots show
   an older view until port 2's fallback finds them. The launchers also set
-  `VICTORY_PORT_DESCRIPTORS_CHECK=1024` with `EVERY=1`: every written heap
-  page once a frame (13-19 ms of the records' threads). The title rewrites a
+  `VICTORY_PORT_DESCRIPTORS_CHECK=all` with `EVERY=1`: every written heap
+  page at every sync of the heaps, so at every submission (with `1024` it
+  was once a frame, at the frame's first sync: records the title wrote
+  later in the frame were found the frame after, and the late passes, sky
+  and lights among them, drew with the frame before's slots: the sky
+  flickered and car lights popped in run df58a76). The title rewrites a
   ring of view records each frame, and a record found frames late is no use
   to the draws of the frames between: `VICTORY_PORT_DESCRIPTORS_CHECK_MS=<ms>`
   caps the fallback's time a frame (as many pages as fit, by what a page took
