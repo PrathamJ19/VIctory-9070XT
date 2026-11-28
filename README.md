@@ -315,6 +315,23 @@ fork's `UP_QUEUE`, `SUBMIT_FRAMES=2`, `SUBMIT_DEPTH=128` and `PLACED_ORDER`.
   page guarded together, those turns found no change the guard missed in a
   whole run, while hashing ~30 MB of unchanged textures a frame on the list
   and submitting threads.
+- **Page mappings on 8 threads again** (`scripts/play.ps1` no longer sets
+  `VICTORY_MAP_THREADS=1`): with one, the title's GPU page-mapping calls
+  (`CopyPageMappings`) mapped each 64 KiB page alone on its streaming
+  thread, every system call queued behind the guards' protection changes:
+  up to 133 ms a call (run 10:18), and streamed textures took 26 s on
+  average to show whole. It was 1 because the groups held the mapping lock
+  longer, which the water read-backs no longer wait for (`ec37067`).
+  `VICTORY_MAP_THREADS=1`: one, as before. A group also tells the GPU side
+  of its pages once per run of adjacent ones, not page by page.
+- **The pass over the heap's views waits less**: a texture slot whose
+  upload is on its way on the copy queue, and which shows its new view
+  only after an upload, waits for the next frame instead of holding the
+  recording thread until that upload has run (up to a second in 50 ms
+  waits; `VICTORY_AHEAD_WAIT=1` waits as before). And the buffer views
+  picked by index (30,000-70,000 slots a frame in busy streets, 13.7 ms at
+  the median that the list waited for at its close) are looked at on 8
+  threads, not 4 (`VICTORY_VIEW_THREADS`).
 - **The submitting thread's own workers** (`VICTORY_SUBMIT_THREADS=<n>`, 4
   by default; 0 shares the others): its refreshes went into the one queue
   of kept threads behind the list threads' texture refreshes and other
