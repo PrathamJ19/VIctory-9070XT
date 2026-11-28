@@ -337,7 +337,7 @@ fork's `UP_QUEUE`, `SUBMIT_FRAMES=2`, `SUBMIT_DEPTH=128` and `PLACED_ORDER`.
   recording thread); what is recorded into the list (states, uploads)
   stays on the recording thread.
 - **At most 256 pages a frame mapped side by side**
-  (`VICTORY_MAP_WIDE_PAGES`; 0: no cap): arriving in a new part of the
+  (`VICTORY_MAP_WIDE_PAGES`; `scripts/play.ps1` sets 1024; 0: no cap): arriving in a new part of the
   city, 8 threads mapping thousands of pages at once held the process's
   address space, and frames took 200-515 ms (run 13:05). Past the cap the
   frame's pages are mapped on 2 threads (`VICTORY_MAP_SPILL_THREADS`, which
