@@ -208,6 +208,15 @@ fork's `UP_QUEUE`, `SUBMIT_FRAMES=2`, `SUBMIT_DEPTH=128` and `PLACED_ORDER`.
 4 GiB in place). Not ported: the fork's vsync switch (this tree has
 `VICTORY_PRESENT_TEARING`), the fill and cost traces.
 
+### Borderless fullscreen for AMD frame generation (2026-11-28)
+
+- `VICTORY_BORDERLESS=1`: the title's main window is made borderless over the
+  whole primary screen, instead of fitted with its frame inside the taskbar's
+  work area. The driver then takes the game for a borderless-fullscreen one,
+  which AMD Fluid Motion Frames (Adrenalin's driver frame generation) needs.
+  Off by default; `Run VIctory 9070XT (No RT, frame gen).bat` is No RT with it.
+  The title's own FSR frame generation stays refused (only the upscaler runs).
+
 ### The ordering's cost, port 2's copies, copies for DDR4 (2026-11-27 evening)
 
 - **Measured in the user's sessions (RX 9070 XT, Series X, No RT, 1440p at

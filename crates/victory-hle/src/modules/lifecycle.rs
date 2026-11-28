@@ -110,8 +110,10 @@ pub extern "system" fn CreateWindowExW(
     instance: HINSTANCE,
     param: *const c_void,
 ) -> HWND {
-    let (x, y, width, height) = fit(parent, x, y, width, height);
-    // SAFETY: the title's own arguments, forwarded (the size fitted).
+    let (ex_style, style, x, y, width, height) =
+        place(parent, ex_style, style, x, y, width, height);
+    // SAFETY: the title's own arguments, forwarded (the size fitted, or the
+    // window made borderless).
     let hwnd = unsafe {
         wm::CreateWindowExW(
             ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
@@ -136,8 +138,10 @@ pub extern "system" fn CreateWindowExA(
     instance: HINSTANCE,
     param: *const c_void,
 ) -> HWND {
-    let (x, y, width, height) = fit(parent, x, y, width, height);
-    // SAFETY: the title's own arguments, forwarded (the size fitted).
+    let (ex_style, style, x, y, width, height) =
+        place(parent, ex_style, style, x, y, width, height);
+    // SAFETY: the title's own arguments, forwarded (the size fitted, or the
+    // window made borderless).
     let hwnd = unsafe {
         wm::CreateWindowExA(
             ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
@@ -145,6 +149,75 @@ pub extern "system" fn CreateWindowExA(
     };
     hook(hwnd);
     hwnd
+}
+
+/// Where a title window goes and how it looks: fitted to the screen
+/// ([`fit`]) or, with `VICTORY_BORDERLESS=1`, the title's main window made
+/// borderless over the whole primary screen ([`borderless_style`]). A
+/// borderless window that covers the screen is what the driver takes for a
+/// borderless-fullscreen game: AMD Fluid Motion Frames (driver frame
+/// generation) and independent flip need it, which a window fitted inside the
+/// taskbar's work area never is. Off by default.
+fn place(
+    parent: HWND,
+    ex_style: u32,
+    style: u32,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+) -> (u32, u32, i32, i32, i32, i32) {
+    if parent.is_null() && borderless() {
+        // SAFETY: plain queries of the primary screen's size.
+        let screen = unsafe {
+            (
+                wm::GetSystemMetrics(wm::SM_CXSCREEN),
+                wm::GetSystemMetrics(wm::SM_CYSCREEN),
+            )
+        };
+        if goes_borderless(style, width, height, screen) {
+            let (ex, st) = borderless_style(ex_style, style);
+            tracing::info!(
+                width,
+                height,
+                ?screen,
+                "title window made borderless over the whole screen (VICTORY_BORDERLESS=1)"
+            );
+            return (ex, st, 0, 0, screen.0, screen.1);
+        }
+    }
+    let (x, y, width, height) = fit(parent, x, y, width, height);
+    (ex_style, style, x, y, width, height)
+}
+
+/// `VICTORY_BORDERLESS=1`: see [`place`].
+fn borderless() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BORDERLESS").is_some_and(|v| v == "1"))
+}
+
+/// Whether a top-level window is the title's main one: not a child, and
+/// asked for at least half the screen each way (a helper window is small or
+/// takes the default size, `CW_USEDEFAULT`, which is negative).
+fn goes_borderless(style: u32, width: i32, height: i32, screen: (i32, i32)) -> bool {
+    let (sw, sh) = screen;
+    style & wm::WS_CHILD == 0 && sw > 0 && sh > 0 && width >= sw / 2 && height >= sh / 2
+}
+
+/// The title's window styles without a frame: no caption, sizing border,
+/// system menu or edges, a pop-up instead. The rest (visibility and the like)
+/// is kept.
+fn borderless_style(ex_style: u32, style: u32) -> (u32, u32) {
+    let frame = wm::WS_CAPTION
+        | wm::WS_THICKFRAME
+        | wm::WS_SYSMENU
+        | wm::WS_MINIMIZEBOX
+        | wm::WS_MAXIMIZEBOX;
+    let edges = wm::WS_EX_WINDOWEDGE
+        | wm::WS_EX_CLIENTEDGE
+        | wm::WS_EX_DLGMODALFRAME
+        | wm::WS_EX_STATICEDGE;
+    (ex_style & !edges, (style & !frame) | wm::WS_POPUP)
 }
 
 /// A console title sizes its window to its render target (
@@ -456,6 +529,28 @@ mod tests {
         let r: Routine = recording_routine;
         constrain_then_suspend(&[(1, r, 10), (2, r, 11)], &[(3, r, 20), (4, r, 21)]);
         assert_eq!(*CALLS.lock().unwrap(), [(10, 1), (11, 1), (20, 1), (21, 1)]);
+    }
+
+    #[test]
+    fn a_borderless_window_loses_its_frame_only() {
+        let (ex, style) = borderless_style(
+            wm::WS_EX_WINDOWEDGE | wm::WS_EX_CLIENTEDGE | wm::WS_EX_APPWINDOW,
+            wm::WS_OVERLAPPEDWINDOW | wm::WS_VISIBLE | wm::WS_CLIPCHILDREN,
+        );
+        assert_eq!(ex, wm::WS_EX_APPWINDOW);
+        assert_eq!(style, wm::WS_POPUP | wm::WS_VISIBLE | wm::WS_CLIPCHILDREN);
+    }
+
+    #[test]
+    fn only_the_main_window_goes_borderless() {
+        let screen = (2560, 1440);
+        let main = wm::WS_OVERLAPPEDWINDOW;
+        assert!(goes_borderless(main, 2560, 1440, screen));
+        assert!(goes_borderless(main, 3840, 2160, screen));
+        assert!(!goes_borderless(main, 640, 360, screen));
+        assert!(!goes_borderless(main, wm::CW_USEDEFAULT, wm::CW_USEDEFAULT, screen));
+        assert!(!goes_borderless(wm::WS_CHILD, 2560, 1440, screen));
+        assert!(!goes_borderless(main, 2560, 1440, (0, 0)));
     }
 
     #[test]
