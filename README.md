@@ -340,8 +340,12 @@ fork's `UP_QUEUE`, `SUBMIT_FRAMES=2`, `SUBMIT_DEPTH=128` and `PLACED_ORDER`.
   (`VICTORY_MAP_WIDE_PAGES`; 0: no cap): arriving in a new part of the
   city, 8 threads mapping thousands of pages at once held the process's
   address space, and frames took 200-515 ms (run 13:05). Past the cap the
-  frame's pages are mapped by the calling thread alone; how many is said
-  every five seconds.
+  frame's pages are mapped on 2 threads (`VICTORY_MAP_SPILL_THREADS`; 1:
+  the calling thread alone, which put 249,342 pages of run 14:23 one after
+  the other on the thread the title streams models and textures on). A
+  line every five seconds says what the title's mapping calls took
+  ("the title's page mappings per second": calls, pages, ms, us a page,
+  the longest call).
 - **Pipelines handed over in pieces stay refused**
   (`DeserializeGraphicsPipelineStateX` 0x1c8 and
   `DeserializeComputePipelineStateX` 0x218; the GDK's `d3d12_xs.h`): the
