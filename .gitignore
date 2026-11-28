@@ -83,3 +83,9 @@ Thumbs.db
 # Backups the patch tool leaves.
 *.orig
 *.rej
+# What a run of victory writes (cache, title data, logs) belongs outside the
+# repository (victory.toml: cache_dir, data_dir); if it is pointed in here:
+/victory-*-cache/
+/victory-*-data/
+/logs/
+*.log
