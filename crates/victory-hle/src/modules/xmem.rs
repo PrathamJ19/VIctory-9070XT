@@ -1587,6 +1587,10 @@ impl Op {
 /// With [`PHYSICAL`] and the change of mapping (`title_memory_remapping`)
 /// held.
 fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
+    // The pages whose own view goes: the GPU side is told of them once per
+    // run of adjacent pages, before the system calls (each telling takes its
+    // locks: the guards' alone among them, a page at a time).
+    let mut unmapping = Vec::new();
     for op in &mut ops {
         let there = physical
             .views
@@ -1599,7 +1603,7 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
                 if let Some((size, slice)) = physical.views.remove(&op.at) {
                     shown_mut().forget(op.at, size, &slice);
                 }
-                victory_gpu::title_memory_unmapping(op.at, PAGE);
+                unmapping.push(op.at);
                 physical.holes.remove(&op.at);
                 (op.had, op.own) = (true, lean());
             }
@@ -1621,16 +1625,18 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
             op.own = true;
         }
     }
+    for (at, len) in page_runs(unmapping) {
+        victory_gpu::title_memory_unmapping(at, len);
+    }
     let done = pool::all(ops);
     let mut ok = true;
+    let mut mapped = Vec::new();
     for (op, done) in done {
         match op.slice {
             Some(slice) if done => {
-                // As in `map`.
+                // As in `map`: noted before the GPU side is told.
                 shown_mut().note(op.at, PAGE, &slice);
-                victory_gpu::title_memory_remapped(op.at, PAGE);
-                victory_gpu::title_memory_view(op.at, PAGE, slice.section.handle as usize, (slice.index * PAGE) as u64);
-                physical.views.insert(op.at, (PAGE, slice));
+                mapped.push((op.at, slice));
             }
             None if op.had && done => {
                 physical.holes.insert(op.at, PAGE);
@@ -1638,7 +1644,31 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
             _ => ok &= done,
         }
     }
+    // Told once per run of adjacent pages, then each page's view (which
+    // comes after the telling of its range).
+    for (at, len) in page_runs(mapped.iter().map(|(at, _)| *at).collect()) {
+        victory_gpu::title_memory_remapped(at, len);
+    }
+    for (at, slice) in mapped {
+        victory_gpu::title_memory_view(at, PAGE, slice.section.handle as usize, (slice.index * PAGE) as u64);
+        physical.views.insert(at, (PAGE, slice));
+    }
     ok
+}
+
+/// Pages (their addresses, each [`PAGE`] long) as runs of adjacent ones:
+/// start and bytes, in address order.
+fn page_runs(mut pages: Vec<usize>) -> Vec<(usize, usize)> {
+    pages.sort_unstable();
+    pages.dedup();
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for at in pages {
+        match runs.last_mut() {
+            Some((start, len)) if *start + *len == at => *len += PAGE,
+            _ => runs.push((at, PAGE)),
+        }
+    }
+    runs
 }
 
 /// The threads that do the system calls of [`change`].
@@ -2081,6 +2111,16 @@ mod tests {
         let process = unsafe { GetCurrentProcess() };
         assert_eq!(XMemVirtualQuery(process, address, &mut info), 1);
         info
+    }
+
+    /// The pages a group changes are told of by runs of adjacent ones, in
+    /// address order, each page once.
+    #[test]
+    fn a_group_s_pages_are_told_in_runs() {
+        let at = 0x7_0000_0000usize;
+        let pages = vec![at + 2 * PAGE, at, at + PAGE, at + 5 * PAGE, at + PAGE, at + 6 * PAGE, at + 9 * PAGE];
+        assert_eq!(page_runs(pages), [(at, 3 * PAGE), (at + 5 * PAGE, 2 * PAGE), (at + 9 * PAGE, PAGE)]);
+        assert!(page_runs(Vec::new()).is_empty());
     }
 
     #[test]
