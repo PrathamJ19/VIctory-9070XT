@@ -211,6 +211,110 @@ fn ahead_wait() -> bool {
 /// upload of their texture was on its way ([`ahead_wait`]), since the start.
 pub(crate) static HEAP_TEXTURES_ON_THEIR_WAY: AtomicU64 = AtomicU64::new(0);
 
+/// Whether the pass over textures picked by index has its read-only looks
+/// done ahead on threads of their own ([`early_looks`];
+/// `VICTORY_TEXTURE_LOOKS_AHEAD=0`: each on the recording thread when the
+/// loop comes to it, as before).
+fn looks_ahead() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_LOOKS_AHEAD").is_none_or(|v| v != "0"))
+}
+
+/// Slots looked at ahead at a time ([`early_looks`]): few, so that what the
+/// loop does not reach (it stops at its budget) costs little.
+const LOOKS_AHEAD: usize = 64;
+
+/// What [`early_looks`] found of a slot, each with what it is of; the loop
+/// takes an answer only where it asks the same.
+#[derive(Clone, Copy, Default)]
+struct EarlyLook {
+    /// A look again at an uploaded texture: the fingerprint of `(at, len)`.
+    print: Option<((u64, u64), u64)>,
+    /// A placed texture: the bytes mapped of `(address, len)`.
+    mapped: Option<((u64, u64), u64)>,
+    /// Whether the host copy holds the bytes of the title texture's levels
+    /// from `first` on: of `(resource, first)`, for the copy and the bytes it
+    /// held then ([`crate::texture::unchanged_key`]).
+    same: Option<((usize, u32), (u64, (u32, crate::texture::Digest)), bool)>,
+}
+
+/// The read-only looks the pass over textures picked by index makes of
+/// `slots` (title slot, write), found side by side on threads of their own
+/// (`crate::land::each_look`): a slot's fingerprint, for one uploaded whole
+/// and looked at again; else the bytes mapped of a placed texture, and
+/// whether the host copy its texture has holds the memory's bytes (a read
+/// of all of it). Each kept with what it was found of, which the loop
+/// compares: nothing is made, uploaded or recorded here. Not the pool the
+/// heap's buffer views are looked at on: that pass runs beside the
+/// recording at the same moment, and one pool takes one batch at a time.
+fn early_looks(
+    heap: &crate::descriptor::Heap,
+    host: &crate::descriptor::host::HostHeap,
+    slots: &[(u32, u64)],
+) -> std::collections::HashMap<u32, EarlyLook> {
+    /// The title's heap, for the threads that look.
+    struct Shared<'a>(&'a crate::descriptor::Heap);
+    // SAFETY: a heap is free-threaded (its methods are called by any thread of
+    // the title's), and it lives until all of them have looked.
+    unsafe impl Sync for Shared<'_> {}
+    impl Shared<'_> {
+        fn handle(&self, index: u32) -> Option<u64> {
+            self.0.handle(index)
+        }
+    }
+    let heap = Shared(heap);
+    let _looking = crate::timeline::span("the heap pass: textures looked at ahead");
+    let checked = host.texture_slots_checked(slots.iter().map(|&(index, _)| index));
+    let look = |n: usize| {
+        let index = slots[n].0;
+        let mut early = EarlyLook::default();
+        if let Some((at, len, ..)) = checked[n] {
+            early.print = Some(((at, len), crate::texture::fingerprint(at, len)));
+            return (index, early);
+        }
+        let (resource, first) = match heap.handle(index).and_then(crate::descriptor::view) {
+            Some(View::Placed(false, resource, desc)) => {
+                let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                let first = crate::resource::first_mip(&desc);
+                let len = crate::resource::placed_bytes_from(&resource, first).unwrap_or(1);
+                let mapped = crate::texture::mapped_bytes(address as *const u8, len as usize);
+                early.mapped = Some(((address, len), mapped));
+                if mapped == 0 || resource[0] == 1 {
+                    return (index, early);
+                }
+                match crate::resource::placed_known(address, &resource) {
+                    Some(texture) => (texture, first),
+                    None => return (index, early),
+                }
+            }
+            Some(View::Shader(object, _))
+                if crate::resource::buffer_bytes(object as This).is_none()
+                    && crate::resource::title_fills(object as This) =>
+            {
+                (object as This, 0)
+            }
+            _ => return (index, early),
+        };
+        // (The same copy holding the same bytes before and after the read:
+        // else the loop reads for itself. Not for a texture draws read
+        // through tables: the loop does not ask it.)
+        if !crate::texture::is_staged(resource)
+            && let Some(key) = crate::texture::unchanged_key(resource)
+        {
+            let same = crate::texture::unchanged(resource, first);
+            if crate::texture::unchanged_key(resource) == Some(key) {
+                early.same = Some(((resource as usize, first), key, same));
+            }
+        }
+        (index, early)
+    };
+    let found: Vec<std::sync::OnceLock<(u32, EarlyLook)>> = slots.iter().map(|_| Default::default()).collect();
+    crate::land::each_look(slots.len(), &|n| {
+        let _ = found[n].set(look(n));
+    });
+    found.into_iter().filter_map(std::sync::OnceLock::into_inner).collect()
+}
+
 /// Whether a texture found changed with nothing to tell of it is looked at
 /// again in the next frame (`VICTORY_RECHECK_SOON=0`: after four, as
 /// before).
@@ -2592,11 +2696,24 @@ impl State {
         let began = std::time::Instant::now();
         BAKE_SERVED.store(0, Ordering::Relaxed);
         let mut served = true;
-        for (index, write) in due {
+        // The read-only looks at the slots (fingerprints, mapped bytes,
+        // whether a host copy holds the memory's bytes), a few slots ahead
+        // of the loop at a time on threads of their own ([`early_looks`]);
+        // what the loop records into the list stays on this thread. Not for
+        // a pass with a budget of its own (early, a bake).
+        let ahead = looks_ahead() && PASS_BUDGET.get().is_none() && !baking;
+        let mut looked: std::collections::HashMap<u32, EarlyLook> = Default::default();
+        let mut next_looks = 0;
+        for (n, &(index, write)) in due.iter().enumerate() {
             if SPENT.load(Ordering::Relaxed) >= bytes_at_most || began.elapsed() > span {
                 served = false;
                 break;
             }
+            if ahead && n == next_looks {
+                looked = early_looks(heap, host, &due[n..due.len().min(n + LOOKS_AHEAD)]);
+                next_looks = n + LOOKS_AHEAD;
+            }
+            let early = looked.get(&index).copied().unwrap_or_default();
             // A placed texture whose memory is not mapped (not streamed in
             // yet, or streamed out again: the heap keeps tens of thousands
             // of such views) gets no host texture; looked at again soon (a
@@ -2623,7 +2740,8 @@ impl State {
             // was shown four frames late, over and over.
             let mut again_in = RECHECK_FRAMES[0];
             if let Some((at, len, print, looks, uploaded)) = host.texture_slot_checked(index) {
-                if crate::texture::fingerprint(at, len) == print {
+                let now = early.print.filter(|&(of, _)| of == (at, len)).map(|(_, print)| print);
+                if now.unwrap_or_else(|| crate::texture::fingerprint(at, len)) == print {
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
                     match RECHECK_FRAMES.get(usize::from(looks) + 1) {
                         Some(wait) => {
@@ -2664,7 +2782,10 @@ impl State {
                 let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
                 let first = crate::resource::first_mip(&desc);
                 let len = crate::resource::placed_bytes_from(&resource, first).unwrap_or(1);
-                let mapped = crate::texture::mapped_bytes(address as *const u8, len as usize);
+                let mapped = match early.mapped {
+                    Some((of, mapped)) if of == (address, len) => mapped,
+                    _ => crate::texture::mapped_bytes(address as *const u8, len as usize),
+                };
                 if mapped == 0 {
                     HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
                     // Streamed out: what the slot showed is let go.
@@ -2789,7 +2910,12 @@ impl State {
                 (Some(_), Some(View::Placed(_, _, desc))) => crate::resource::first_mip(desc),
                 _ => 0,
             };
-            let same = !tabled && crate::texture::unchanged(resource, first);
+            let same = !tabled
+                && match early.same {
+                    // (Looked at for the host copy that is there now, holding what it held.)
+                    Some((of, key, same)) if of == (resource as usize, first) && Some(key) == crate::texture::unchanged_key(resource) => same,
+                    _ => crate::texture::unchanged(resource, first),
+                };
             if same {
                 HEAP_TEXTURES_SAME.fetch_add(1, Ordering::Relaxed);
                 if shows_other && let Some(handle) = heap.handle(index) {

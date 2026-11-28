@@ -330,7 +330,12 @@ fork's `UP_QUEUE`, `SUBMIT_FRAMES=2`, `SUBMIT_DEPTH=128` and `PLACED_ORDER`.
   the recording took 37 ms at nine tenths against 23, and up to 92 ms once.
   Their host copies are found once a pass for each range their views ask
   about, not once per slot behind the copies' locks
-  (`VICTORY_HEAP_FIND_ONCE=0`: per slot).
+  (`VICTORY_HEAP_FIND_ONCE=0`: per slot). The texture side's read-only
+  looks (fingerprints, mapped bytes, whether a host copy holds the
+  memory's bytes) are made 64 slots ahead at a time on 4 threads of their
+  own (`VICTORY_LOOK_THREADS`; `VICTORY_TEXTURE_LOOKS_AHEAD=0`: on the
+  recording thread); what is recorded into the list (states, uploads)
+  stays on the recording thread.
 - **The submitting thread's own workers** (`VICTORY_SUBMIT_THREADS=<n>`, 4
   by default; 0 shares the others): its refreshes went into the one queue
   of kept threads behind the list threads' texture refreshes and other

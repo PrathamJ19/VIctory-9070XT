@@ -2013,6 +2013,12 @@ impl HostHeap {
         self.textures.lock().unwrap_or_else(|e| e.into_inner()).checked(index)
     }
 
+    /// [`HostHeap::texture_slot_checked`] of each of `slots`, under one lock.
+    pub(crate) fn texture_slots_checked(&self, slots: impl Iterator<Item = u32>) -> Vec<Option<(u64, u64, u64, u8, u64)>> {
+        let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        slots.map(|index| textures.checked(index)).collect()
+    }
+
     /// Nothing to upload at title slot `index` now (its memory is not
     /// mapped, or no more of it than before): looked at again after 1, 2,
     /// 4, ... frames, at most `most`.

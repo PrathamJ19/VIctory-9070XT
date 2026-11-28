@@ -1693,6 +1693,16 @@ pub(crate) fn unchanged(resource: This, first: u32) -> bool {
     })
 }
 
+/// What [`unchanged`] of `resource` compares title memory with: its host
+/// copy (by [`crate::resource::HostTexture::serial`]) and what that copy
+/// holds. While it is the same, so is the answer for the same bytes.
+/// `None`: there is nothing to compare with (`unchanged` is false).
+pub(crate) fn unchanged_key(resource: This) -> Option<(u64, (u32, Digest))> {
+    let copy = crate::resource::made_copy(resource)?;
+    let held = (*copy.holds.lock().unwrap_or_else(|e| e.into_inner()))?;
+    Some((copy.serial, held))
+}
+
 /// Where the levels from `first` on of a title texture are: address and
 /// bytes.
 pub(crate) fn title_span(resource: This, first: u32) -> Option<(u64, u64)> {

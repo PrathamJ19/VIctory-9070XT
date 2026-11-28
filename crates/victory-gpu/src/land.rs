@@ -354,6 +354,21 @@ pub(crate) fn each_view(records: bool, count: usize, f: &(dyn Fn(usize) + Sync))
         .each(count, f);
 }
 
+/// Calls `f` with every number below `count`, on this thread and on threads
+/// kept for the read-only looks of the pass over textures picked by index
+/// (`VICTORY_LOOK_THREADS`, 4 with this one; 1: on this one alone). Not
+/// those of [`each_view`]: the pass over the heap's buffer views runs on
+/// them beside the recording at the same moment, and a pool takes one
+/// batch at a time.
+pub(crate) fn each_look(count: usize, f: &(dyn Fn(usize) + Sync)) {
+    static POOL: OnceLock<&'static Pool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let threads = std::env::var("VICTORY_LOOK_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(4usize);
+        Pool::new("victory-looks", threads.clamp(1, 16))
+    })
+    .each(count, f);
+}
+
 /// A piece to land: the copy's number, the title address, its bytes.
 pub(crate) type Piece = (u64, usize, usize);
 
