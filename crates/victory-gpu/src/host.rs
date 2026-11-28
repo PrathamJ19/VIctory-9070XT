@@ -3392,7 +3392,7 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
                 .collect::<Vec<_>>()
         })
         .collect();
-    if !copied.is_empty() && !join_cpu_copies() {
+    if !copied.is_empty() && (!join_cpu_copies() || copied.len() > JOIN_COPIES_MOST) {
         return false;
     }
     let ahead: Vec<&HostList> = ahead.collect();
@@ -3453,16 +3453,18 @@ fn copies_meet_reads(ahead: &[&HostList], copied: &[(usize, usize, usize)]) -> b
                 .collect::<Vec<_>>()
         }),
     );
-    let in_place = |at: usize, len: usize| crate::port::in_place_at(at, len) || crate::shadow::placed_over(at as u64, len as u64);
-    let shown_once = |at: usize, len: usize| crate::inplace::written_with_aliases(at, len).is_some_and(|r| r.len() == 1);
-    copied.iter().any(|&(dst, src, len)| {
-        touches(&read, dst, dst + len)
-            || in_place(dst, len)
-            || in_place(src, len)
-            || !shown_once(dst, len)
-            || !shown_once(src, len)
-    })
+    // The cheap look first, then each map once for all of them (a frame has
+    // some 1,000 such copies).
+    if copied.iter().any(|&(dst, _, len)| touches(&read, dst, dst + len)) {
+        return true;
+    }
+    let ends: Vec<(usize, usize)> = copied.iter().flat_map(|&(dst, src, len)| [(dst, dst + len.max(1)), (src, src + len.max(1))]).collect();
+    crate::port::any_in_place(&ends) || crate::inplace::any_shown_elsewhere(&ends) || crate::shadow::any_placed_over(&ends)
 }
+
+/// The most title copies done on the CPU a part may have and still be
+/// looked at for joining ([`copies_meet_reads`]): past it, not joined.
+const JOIN_COPIES_MOST: usize = 256;
 
 /// Whether a bottom-of-pipe write of `list` meets `wait`.
 pub(crate) fn will_meet(list: &HostList, wait: &crate::list::ValueWait) -> bool {
@@ -8661,6 +8663,7 @@ impl Batch {
     /// Whether `staging` is still to be refreshed in this submission (and
     /// notes it refreshed). Its memory not known: any title write makes it
     /// due again.
+    #[cfg(test)]
     fn texture_due<T>(&mut self, staging: &std::sync::Arc<T>) -> bool {
         self.texture_due_over(staging, 0, usize::MAX)
     }

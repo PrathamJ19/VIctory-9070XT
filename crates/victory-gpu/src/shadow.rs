@@ -5932,22 +5932,29 @@ fn longest_tail(windows: impl Iterator<Item = (u64, u64)>, address: u64, end: u6
 }
 
 /// Whether `[address, address + len)` lies in one title buffer.
-/// Whether `[address, address + len)` lies over a title buffer or a window
+/// Whether one of `ranges` (start, end) lies over a title buffer or a window
 /// that is in place (the card reads the title's own bytes there, with no
-/// refresh to tell of it).
-pub(crate) fn placed_over(address: u64, len: u64) -> bool {
-    let end = address.saturating_add(len.max(1));
+/// refresh to tell of it): one look at each map for all of them.
+pub(crate) fn any_placed_over(ranges: &[(usize, usize)]) -> bool {
     {
         let map = buffers_read();
-        let mut near = map.range(..(end, 0)).rev().take(64);
-        if near.any(|(k, e)| k.0 < end && address < e.end && e.shadow.as_ref().is_some_and(|s| s.place.is_some())) {
+        let buffer = |address: u64, end: u64| {
+            map.range(..(end, 0))
+                .rev()
+                .take(64)
+                .any(|(k, e)| k.0 < end && address < e.end && e.shadow.as_ref().is_some_and(|s| s.place.is_some()))
+        };
+        if ranges.iter().any(|&(at, end)| buffer(at as u64, end as u64)) {
             return true;
         }
     }
     let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
-    loose
-        .range((address.saturating_sub(WINDOW), 0)..(end, 0))
-        .any(|(key, s)| key.0 < end && address < key.0 + key.1 && s.place.is_some())
+    ranges.iter().any(|&(at, end)| {
+        let (address, end) = (at as u64, end as u64);
+        loose
+            .range((address.saturating_sub(WINDOW), 0)..(end, 0))
+            .any(|(key, s)| key.0 < end && address < key.0 + key.1 && s.place.is_some())
+    })
 }
 
 pub(crate) fn in_buffer(address: u64, len: u64) -> Option<(u64, u64)> {

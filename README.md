@@ -278,6 +278,12 @@ fork's `UP_QUEUE`, `SUBMIT_FRAMES=2`, `SUBMIT_DEPTH=128` and `PLACED_ORDER`.
   before such a copy only those over what it writes are brought up to date
   or made due again (it made every texture of the submission due again,
   rechecked by the next list that samples it, ~1,000 times a frame).
+- **Write-watch askings, measured** (`watch::reset_bench`, run by name, no
+  game): the kernel's reset (the default) costs less than asking without it
+  and resetting the pages found after (`VICTORY_ASK_NORESET=1`): 18.6 against
+  78.9 us for 4 MB with 64 pages written and 12 threads busy, 218 against 370
+  us for 90 MB. An asking's cost grows with the range (some 75 us for 90 MB
+  with nothing written), so it stays off.
 - **The submitting thread's own workers** (`VICTORY_SUBMIT_THREADS=<n>`, 4
   by default; 0 shares the others): its refreshes went into the one queue
   of kept threads behind the list threads' texture refreshes and other

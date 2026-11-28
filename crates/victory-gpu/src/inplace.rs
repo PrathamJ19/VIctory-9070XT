@@ -444,6 +444,24 @@ pub(crate) fn written_with_aliases(at: usize, len: usize) -> Option<Vec<(usize, 
     Some(out)
 }
 
+/// Whether a byte of one of `ranges` (start, end) lies in a 64 KiB page the
+/// title shows at another address too: one look at the views for all.
+pub(crate) fn any_shown_elsewhere(ranges: &[(usize, usize)]) -> bool {
+    let v = views();
+    if v.pages_twice == 0 {
+        return false;
+    }
+    ranges.iter().any(|&(at, end)| {
+        let first = v.views.range(..=at).next_back().filter(|(base, view)| *base + view.0 > at).map(|(base, _)| *base);
+        v.views.range(first.unwrap_or(at)..end).any(|(&base, &(bytes, section, offset))| {
+            let from = at.max(base) & !(K64 - 1);
+            (from..end.min(base + bytes))
+                .step_by(K64)
+                .any(|page| v.pages.get(&(section, offset + (page - base) as u64)).is_some_and(|shown| shown.len() > 1))
+        })
+    })
+}
+
 /// The address of the 64 KiB page shown at `page` in every title view that
 /// shows it, `page`'s own address included; empty if `page` is not a view.
 pub(crate) fn pages_of(page: usize) -> Vec<usize> {
@@ -1938,6 +1956,9 @@ mod alias_tests {
             mine(written_with_aliases(at + K64 + 100, 8)),
             Some(vec![(at + K64 + 100, at + K64 + 108), (at + 8 * K64 + 100, at + 8 * K64 + 108)])
         );
+        // The batched look says the same.
+        assert!(!any_shown_elsewhere(&[(at + 16, at + 48)]));
+        assert!(any_shown_elsewhere(&[(at + 16, at + 48), (at + K64 + 100, at + K64 + 108)]));
         super::views_gone(at, 2 * K64);
         super::views_gone(at + 8 * K64, K64);
     }

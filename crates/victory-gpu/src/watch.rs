@@ -6008,3 +6008,99 @@ mod rearm_tests {
         unsafe { VirtualFree(page as *mut _, 0, MEM_RELEASE) };
     }
 }
+
+/// How long a write-watch asking takes with the kernel's reset and without
+/// it (the pages found reset after, [`no_reset`]), over write-watched memory
+/// with few pages written, with threads of the process busy on other cores
+/// meanwhile (a reset changes page tables, which the other cores' views of
+/// them must then drop). No game needed:
+/// `cargo test -p victory-gpu --release --features diagnostics -- --ignored --nocapture write_watch_resets`
+#[cfg(test)]
+mod reset_bench {
+    use windows_sys::Win32::System::Memory::{
+        GetWriteWatch, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, ResetWriteWatch, VirtualAlloc, VirtualFree,
+    };
+
+    const PAGE: usize = 4096;
+    /// (Not in windows-sys' memory module.)
+    const MEM_WRITE_WATCH: u32 = 0x20_0000;
+
+    /// Microseconds an asking takes, the mean of `rounds`, with `written`
+    /// pages written before each.
+    fn asking_us(base: *mut u8, bytes: usize, written: usize, reset_after: bool, rounds: usize) -> f64 {
+        let mut found = vec![0usize; bytes / PAGE];
+        let mut total = 0.0;
+        for round in 0..rounds {
+            for k in 0..written {
+                let page = (k * 7919 + round * 104_729) % (bytes / PAGE);
+                // SAFETY: inside the allocation.
+                unsafe { base.add(page * PAGE).write_volatile(round as u8) };
+            }
+            let mut count = found.len();
+            let mut granularity = 0;
+            let started = std::time::Instant::now();
+            // SAFETY: the answer buffer holds `count` entries.
+            unsafe {
+                GetWriteWatch(if reset_after { 0 } else { 1 }, base.cast(), bytes, found.as_mut_ptr().cast(), &mut count, &mut granularity);
+                if reset_after {
+                    let mut i = 0;
+                    while i < count {
+                        let mut k = i + 1;
+                        while k < count && found[k] == found[k - 1] + PAGE {
+                            k += 1;
+                        }
+                        ResetWriteWatch(found[i] as *const _, (k - i) * PAGE);
+                        i = k;
+                    }
+                }
+            }
+            total += started.elapsed().as_secs_f64() * 1e6;
+        }
+        total / rounds as f64
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn write_watch_resets() {
+        for mb in [4usize, 90] {
+            let bytes = mb << 20;
+            // SAFETY: an allocation of our own, freed below.
+            let base = unsafe { VirtualAlloc(std::ptr::null(), bytes, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) }.cast::<u8>();
+            assert!(!base.is_null());
+            // Every page there once.
+            // SAFETY: inside the allocation.
+            unsafe { std::ptr::write_bytes(base, 1, bytes) };
+            for busy in [0usize, 12] {
+                let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let threads: Vec<_> = (0..busy)
+                    .map(|i| {
+                        let stop = stop.clone();
+                        let (at, pages) = (base as usize, bytes / PAGE);
+                        std::thread::spawn(move || {
+                            let mut sum = 0u64;
+                            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                                // Reads of the memory, as the title's threads and ours do.
+                                let page = (i * 64 + sum as usize % 1024) % pages;
+                                // SAFETY: inside the allocation.
+                                sum = sum.wrapping_add(unsafe { ((at + page * PAGE) as *const u64).read_volatile() });
+                            }
+                            std::hint::black_box(sum);
+                        })
+                    })
+                    .collect();
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                for written in [0usize, 4, 64] {
+                    let with = asking_us(base, bytes, written, false, 200);
+                    let without = asking_us(base, bytes, written, true, 200);
+                    eprintln!(
+                        "{mb:>3} MB, {written:>2} pages written, {busy:>2} busy threads: kernel's reset {with:8.1} us, reset after {without:8.1} us"
+                    );
+                }
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                threads.into_iter().for_each(|t| t.join().unwrap());
+            }
+            // SAFETY: ours.
+            unsafe { VirtualFree(base.cast(), 0, MEM_RELEASE) };
+        }
+    }
+}

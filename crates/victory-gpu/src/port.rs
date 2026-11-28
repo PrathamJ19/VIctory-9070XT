@@ -311,14 +311,15 @@ fn touches(at: usize, len: usize) -> bool {
     hi != 0 && (at as u64) < hi && (at as u64).saturating_add(len as u64) > BOUNDS[0].load(Ordering::Relaxed)
 }
 
-/// Whether `[at, at + len)` lies over a region in place, each region looked
-/// at (not the quick look of the bounds alone).
-pub(crate) fn in_place_at(at: usize, len: usize) -> bool {
-    if !touches(at, len) {
+/// Whether one of `ranges` (start, end) lies over a region in place, each
+/// region looked at (not the quick look of the bounds alone).
+pub(crate) fn any_in_place(ranges: &[(usize, usize)]) -> bool {
+    let near: Vec<&(usize, usize)> = ranges.iter().filter(|r| touches(r.0, r.1.saturating_sub(r.0).max(1))).collect();
+    if near.is_empty() {
         return false;
     }
-    let (at, end) = (at as u64, (at as u64).saturating_add(len.max(1) as u64));
-    REGIONS.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|r| r.start < end && at < r.end)
+    let regions = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
+    near.iter().any(|&&(at, end)| regions.iter().any(|r| r.start < end as u64 && (at as u64) < r.end))
 }
 
 /// A fill of upload memory read `len` bytes at `src` on the CPU.
