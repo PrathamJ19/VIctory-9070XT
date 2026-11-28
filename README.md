@@ -342,13 +342,14 @@ fork's `UP_QUEUE`, `SUBMIT_FRAMES=2`, `SUBMIT_DEPTH=128` and `PLACED_ORDER`.
   address space, and frames took 200-515 ms (run 13:05). Past the cap the
   frame's pages are mapped by the calling thread alone; how many is said
   every five seconds.
-- **Compute pipelines handed over in pieces**
-  (`DeserializeComputePipelineStateX`, device 0x218; the GDK's
-  `d3d12_xs.h`): their packet, metadata, GFX10 code and program metadata
-  are FSPX's entries, so they are made as the AMD upscaler's are. The
-  graphics method (0x1c8) still fails. `VICTORY_DESERIALIZE_COMPUTE=0`:
-  both fail, as before. Placed texture views of no memory (address 0) are
-  null descriptors and no longer warned about.
+- **Pipelines handed over in pieces stay refused**
+  (`DeserializeGraphicsPipelineStateX` 0x1c8 and
+  `DeserializeComputePipelineStateX` 0x218; the GDK's `d3d12_xs.h`): the
+  title then makes them from their shader containers. Answering 0x218
+  from the pieces (run 13:54) had it take those in place of 1,100 of its
+  usual compute pipelines, most of which did not translate: the world
+  stayed black. Placed texture views of no memory (address 0) are null
+  descriptors and no longer warned about.
 - **The submitting thread's own workers** (`VICTORY_SUBMIT_THREADS=<n>`, 4
   by default; 0 shares the others): its refreshes went into the one queue
   of kept threads behind the list threads' texture refreshes and other

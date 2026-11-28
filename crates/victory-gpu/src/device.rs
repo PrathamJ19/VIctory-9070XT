@@ -349,19 +349,23 @@ fn feature_levels(data: *mut c_void) -> HRESULT {
 /// Device methods 0x1c8 and 0x218 (`SLOT`): the console's
 /// `DeserializeGraphicsPipelineStateX` and `DeserializeComputePipelineStateX`
 /// (the GDK's `d3d12_xs.h`, device table entries 57 and 67), which make a
-/// pipeline from pieces the title kept: a root signature, the pipeline's
-/// packet and metadata, then each stage's GFX10 code and metadata. The
-/// title calls both (title+0x2477578 and title+0x24800d5) as `(this,
-/// description, interface id, out)`, asks for `ID3D12PipelineState`, and on
-/// success keeps the object `out` names and draws with it; on failure it
-/// goes without that pipeline, silently. The compute one is made
-/// ([`deserialize_compute`]); what it cannot make, and every graphics one,
-/// fails here as before, with `out` null, and the first ones log the
-/// description's words and what its first word points at.
-/// shortcut: graphics not implemented (its packet holds the stages'
-/// register state, which a host pipeline description would be made from).
-/// Answering `S_OK` here without making the pipeline would hand the title
-/// whatever its stack held as an object.
+/// pipeline from pieces the title kept (a root signature, the pipeline's
+/// packet and metadata, each stage's GFX10 code and metadata). The title
+/// calls both (title+0x2477578 and title+0x24800d5) as `(this, description,
+/// interface id, out)`, asks for `ID3D12PipelineState`, and on success keeps
+/// the object `out` names and draws with it. On failure it makes the
+/// pipeline the usual way, from its shader container: so these are a
+/// shortcut of its pipeline cache, and failing them costs nothing. They
+/// fail, with `out` null, and the first calls log the description's words
+/// and what its first word points at.
+/// Not to be answered: with 0x218 answered by pipelines made from the
+/// pieces (the compute shader's FSPX entries; run 2026-11-28 13:54) the
+/// title took those in place of 1,100 of the compute pipelines it makes from
+/// containers, and most of them did not translate (437 had root parameters
+/// of a type the FSPX reader does not know, the rest code the containers'
+/// translation never met): their dispatches were dropped and the world
+/// stayed black. Answering `S_OK` without making a pipeline would hand the
+/// title whatever its stack held as an object.
 extern "system" fn unknown_pipeline<const SLOT: usize>(
     _: This,
     desc: *const u8,
@@ -403,95 +407,6 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
         );
     }
     E_NOTIMPL
-}
-
-/// `D3D12XBOX_DESERIALIZE_COMPUTE_PIPELINE_STATE` (`d3d12_xs.h`): the
-/// description device method 0x218 takes. Each piece a pointer and its
-/// bytes; the packet, the pipeline's metadata, the code and the program's
-/// metadata are FSPX's entries 0, 1, 6 and 7
-/// (`victory_shader::native::fspx_part`).
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct DeserializeCompute {
-    root: This,
-    packet: *const u8,
-    packet_size: usize,
-    pipeline: *const u8,
-    pipeline_size: usize,
-    code: *const u8,
-    code_size: usize,
-    program: *const u8,
-    program_size: usize,
-}
-
-/// Device method 0x218, `DeserializeComputePipelineStateX(desc, iid, out)`:
-/// the compute shader's GFX10 code and metadata, with the pipeline's packet,
-/// put together as the FSPX data of an `ACCC` part (as the AMD upscaler's
-/// shaders come), a container the compute pipeline is made from as any
-/// other (whose root layout is the program's own: the root signature given
-/// is not looked at, as `CreateComputePipelineState`'s is not). Pieces that
-/// do not read as that layout fail as the method always did
-/// ([`unknown_pipeline`]). `VICTORY_DESERIALIZE_COMPUTE=0`: every call fails.
-extern "system" fn deserialize_compute(this: This, desc: *const u8, iid: *const Iid, out: *mut This) -> HRESULT {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let on = *ON.get_or_init(|| std::env::var_os("VICTORY_DESERIALIZE_COMPUTE").is_none_or(|v| v != "0"));
-    match deserialized_compute(desc).filter(|_| on) {
-        Some(container) => {
-            use std::sync::atomic::{AtomicU32, Ordering};
-            static MADE: AtomicU32 = AtomicU32::new(0);
-            let made = MADE.fetch_add(1, Ordering::Relaxed) + 1;
-            if made <= 4 || made.is_power_of_two() {
-                tracing::info!(
-                    made,
-                    bytes = container.len(),
-                    "a compute pipeline the title handed over in pieces (DeserializeComputePipelineStateX) is made from its GFX10 code"
-                );
-            }
-            pipeline::create_compute_from(&container, iid, out)
-        }
-        None => unknown_pipeline::<0x218>(this, desc, iid, out),
-    }
-}
-
-/// The container [`deserialize_compute`] makes the pipeline from: `None`
-/// where a piece is missing, past 1 MiB, cannot be read, or the program's
-/// metadata does not describe this code
-/// (`victory_shader::native::fspx_metadata_fits`).
-fn deserialized_compute(desc: *const u8) -> Option<Vec<u8>> {
-    use victory_shader::FourCC;
-    use victory_shader::native::{fspx_metadata_fits, fspx_part};
-    /// Pieces are a few KiB.
-    const MOST: usize = 1 << 20;
-    /// The packet: thread-group size, wave size and the program registers.
-    const PACKET: usize = 0x1c;
-    if desc.is_null() {
-        return None;
-    }
-    // Read through the kernel, as the title's other pieces are: none of the
-    // pointers is known to be mapped.
-    #[cfg(windows)]
-    let read = |at: *const u8, n: usize| -> Option<Vec<u8>> {
-        let mut bytes = vec![0u8; n];
-        (!at.is_null() && n <= MOST && crate::host::read_into(at, &mut bytes)).then_some(bytes)
-    };
-    #[cfg(not(windows))]
-    let read = |_: *const u8, _: usize| None::<Vec<u8>>;
-    let words = read(desc, size_of::<DeserializeCompute>())?;
-    // SAFETY: as many bytes as the description has, of plain fields.
-    let d = unsafe { words.as_ptr().cast::<DeserializeCompute>().read_unaligned() };
-    let _ = d.root;
-    if d.packet_size != PACKET || d.code_size == 0 || !d.code_size.is_multiple_of(4) {
-        return None;
-    }
-    let packet = read(d.packet, d.packet_size)?;
-    let pipeline = if d.pipeline_size == 0 { Vec::new() } else { read(d.pipeline, d.pipeline_size)? };
-    let code = read(d.code, d.code_size)?;
-    let program = read(d.program, d.program_size)?;
-    if !fspx_metadata_fits(&program, code.len()) {
-        return None;
-    }
-    let part = fspx_part(&packet, &pipeline, &code, &program);
-    Some(victory_shader::dxbc::build(&[(FourCC::ACCC, &part)]))
 }
 
 /// The host device's state: the console's device is removed when the host's is
@@ -547,7 +462,7 @@ static FUNCTIONS: Table<160> = {
     f[57] = unknown_pipeline::<0x1c8> as *const (); // 0x1c8
     f[61] = descriptor::create_sampler_x as *const (); // 0x1e8
     f[62] = pipeline::create_compute_x as *const (); // 0x1f0
-    f[67] = deserialize_compute as *const (); // 0x218
+    f[67] = unknown_pipeline::<0x218> as *const (); // 0x218
     f[69] = object::ignore as *const (); // 0x228 debug error filter
     f[70] = descriptor::create_placed_srv as *const (); // 0x230
     f[71] = descriptor::create_placed_uav as *const (); // 0x238
