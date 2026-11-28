@@ -283,7 +283,11 @@ fork's `UP_QUEUE`, `SUBMIT_FRAMES=2`, `SUBMIT_DEPTH=128` and `PLACED_ORDER`.
   and resetting the pages found after (`VICTORY_ASK_NORESET=1`): 18.6 against
   78.9 us for 4 MB with 64 pages written and 12 threads busy, 218 against 370
   us for 90 MB. An asking's cost grows with the range (some 75 us for 90 MB
-  with nothing written), so it stays off.
+  with nothing written), so it stays off. A list's prelude (its state
+  changes and texture uploads, a list of its own before it) costs 2.6 us to
+  record on the RX 9070 XT's driver (`host::prelude_bench`: allocator reset
+  0.1, list reset 1.2, eight transitions 1.0, close 0.2), some 0.5 ms a
+  frame for ~200 of them: not where the submitting thread's time goes.
 - **The submitting thread's own workers** (`VICTORY_SUBMIT_THREADS=<n>`, 4
   by default; 0 shares the others): its refreshes went into the one queue
   of kept threads behind the list threads' texture refreshes and other

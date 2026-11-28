@@ -11827,3 +11827,96 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     }
 }
 
+
+/// What a list's prelude costs to record on the card's driver (no game, no
+/// list is run): its allocator's reset, the list's reset, a barrier call of
+/// a few transitions, the close. Run by name:
+/// `cargo test -p victory-gpu --release --features diagnostics -- --ignored --nocapture prelude_recording`
+#[cfg(test)]
+mod prelude_bench {
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+
+    #[test]
+    #[ignore = "benchmark on the card"]
+    fn prelude_recording() {
+        // SAFETY: plain object creation and recording on a device of the
+        // test's own; nothing is executed.
+        unsafe {
+            let mut device: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).is_err() {
+                eprintln!("no device");
+                return;
+            }
+            let device = device.unwrap();
+            let mut textures = Vec::new();
+            for _ in 0..8 {
+                let mut t: Option<ID3D12Resource> = None;
+                device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                            Width: 256,
+                            Height: 256,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                            ..Default::default()
+                        },
+                        D3D12_RESOURCE_STATE_COMMON,
+                        None,
+                        &mut t,
+                    )
+                    .unwrap();
+                textures.push(t.unwrap());
+            }
+            let barriers: Vec<D3D12_RESOURCE_BARRIER> = textures
+                .iter()
+                .map(|t| crate::host::transition(t, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE))
+                .collect();
+            let pairs: Vec<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)> = (0..64)
+                .map(|_| {
+                    let a: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+                    let l: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &a, None).unwrap();
+                    l.Close().unwrap();
+                    (a, l)
+                })
+                .collect();
+            for round in 0..3 {
+                let mut parts = [0f64; 4];
+                let n = 2000;
+                for i in 0..n {
+                    let (a, l) = &pairs[i % pairs.len()];
+                    let t0 = std::time::Instant::now();
+                    a.Reset().unwrap();
+                    let t1 = std::time::Instant::now();
+                    l.Reset(a, None).unwrap();
+                    let t2 = std::time::Instant::now();
+                    l.ResourceBarrier(&barriers);
+                    let t3 = std::time::Instant::now();
+                    l.Close().unwrap();
+                    let t4 = std::time::Instant::now();
+                    for (p, d) in parts.iter_mut().zip([t1 - t0, t2 - t1, t3 - t2, t4 - t3]) {
+                        *p += d.as_secs_f64() * 1e6;
+                    }
+                }
+                let per: Vec<f64> = parts.iter().map(|p| p / n as f64).collect();
+                eprintln!(
+                    "round {round}: per prelude {:.1} us: allocator reset {:.1}, list reset {:.1}, 8 transitions {:.1}, close {:.1}",
+                    per.iter().sum::<f64>(),
+                    per[0],
+                    per[1],
+                    per[2],
+                    per[3]
+                );
+            }
+            // (The barriers borrow the textures: nothing to release.)
+            drop(barriers);
+        }
+    }
+}
