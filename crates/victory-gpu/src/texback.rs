@@ -464,7 +464,10 @@ mod tests {
         let changer = std::thread::spawn(move || {
             let _changing = crate::watch::title_memory_remapping();
             held.0.send(()).unwrap();
-            release.1.recv().unwrap();
+            // Let go in any case after a while: a ticket that waited for it
+            // fails the test below instead of holding every other test that
+            // reads title memory.
+            let _ = release.1.recv_timeout(std::time::Duration::from_secs(2));
         });
         held.1.recv().unwrap();
         let started = std::time::Instant::now();
