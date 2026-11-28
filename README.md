@@ -302,6 +302,19 @@ fork's `UP_QUEUE`, `SUBMIT_FRAMES=2`, `SUBMIT_DEPTH=128` and `PLACED_ORDER`.
   mapped was read again at most every 30 frames (two seconds at 14 fps:
   water and road textures popping in); with a write or a mapping of it told
   to the guard since, after 4.
+- **Textures shown at two addresses follow writes at either**
+  (`VICTORY_ALIAS_TEXTURES=0`: not): our own writes into title memory (the
+  title's GPU copies done on the CPU, file reads) told the pass over the
+  textures picked by index of the written range alone. A texture whose
+  pages the title also shows at another address changed unseen there and
+  was found only by a later look, 12-40 frames late (run 10:18: 196 of 200
+  such finds; the flickering props and lights). The same pages at their
+  other addresses are told too.
+- **Unwritten textures are hashed every 32nd frame** (was 8th;
+  `VICTORY_TEXTURE_HASH_EVERY=8` as before): with every view of a guarded
+  page guarded together, those turns found no change the guard missed in a
+  whole run, while hashing ~30 MB of unchanged textures a frame on the list
+  and submitting threads.
 - **The submitting thread's own workers** (`VICTORY_SUBMIT_THREADS=<n>`, 4
   by default; 0 shares the others): its refreshes went into the one queue
   of kept threads behind the list threads' texture refreshes and other
